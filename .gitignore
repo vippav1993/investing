@@ -22,6 +22,7 @@ dist/
 .ruff_cache/
 .pytest_cache/
 .hypothesis/
+.import_linter_cache/
 .coverage
 .coverage.*
 coverage.json

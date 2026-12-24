@@ -118,10 +118,14 @@ def test_price_rounding_examples_and_bounds() -> None:
     ) == Decimal("101.5")
 
 
+MILLI_DEC = st.integers(min_value=1, max_value=10_000_000).map(lambda v: Decimal(v).scaleb(-3))
+CENT_TICK = st.integers(min_value=1, max_value=100).map(lambda v: Decimal(v).scaleb(-2))
+
+
 @given(
-    desired=st.decimals(min_value="0.001", max_value="100000", places=3),
-    tick=st.decimals(min_value="0.01", max_value="1.0", places=2),
-    cap=st.decimals(min_value="0.005", max_value="100000", places=3),
+    desired=MILLI_DEC,
+    tick=CENT_TICK,
+    cap=MILLI_DEC,
     side=st.sampled_from([OrderSide.BUY, OrderSide.SELL]),
 )
 def test_hypothesis_price_never_violates_signal_bounds(

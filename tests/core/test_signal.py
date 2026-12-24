@@ -194,12 +194,15 @@ def test_decimal_precision_and_independent_evidence_lists() -> None:
     assert restored == s1
 
 
+CENT_DEC = st.integers(min_value=1, max_value=10_000_000).map(lambda v: Decimal(v).scaleb(-2))
+
+
 @given(
     source=st.sampled_from(list(SignalSource)),
     ttl_offset_seconds=st.integers(min_value=-5, max_value=90000),
     direction=st.sampled_from(list(Direction)),
-    max_entry=st.none() | st.decimals(min_value="0.01", max_value="100000", places=2),
-    min_entry=st.none() | st.decimals(min_value="0.01", max_value="100000", places=2),
+    max_entry=st.none() | CENT_DEC,
+    min_entry=st.none() | CENT_DEC,
 )
 def test_hypothesis_signal_invariants_match_reference(
     source: SignalSource,

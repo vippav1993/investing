@@ -1,0 +1,14 @@
+# Quant gate thresholds (spec §4). Pydantic: QuantGateThresholds (extra="forbid").
+# Loosening of numeric thresholds requires human ADR approval via assert_config_change_permitted;
+# structural rules (IS > 0, n_trials only from experiment_trials, embargo >= horizon) are Literal[...] guards.
+version: 1
+notes: "Spec §4 fixed structural gates + YAML numeric thresholds."
+is_sharpe_strictly_positive: true
+oos_sharpe_min: "1.0"
+oos_is_ratio_min: "0.5"
+psr_min: "0.95"
+dsr_min: "0.95"
+lockbox_months_min: 6
+lockbox_months_max: 12
+embargo_at_least_horizon: true
+n_trials_source: experiment_trials

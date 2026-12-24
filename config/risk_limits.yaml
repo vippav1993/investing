@@ -1,0 +1,114 @@
+# Versioned risk limits (spec §0, §7). Pydantic schema: moex_agent.risk.limits.RiskLimits (extra="forbid").
+# Loosening requires human ADR approval (`HumanAdrApproval`); tightening can be applied automatically.
+# CAPITAL: user explicitly instructed not to bind to a specific capital -> capital_rub is null (None).
+version: 1
+notes: "Phase 0 baseline risk profile; capital is set later by the human. Prices use Decimal semantics."
+capital_rub: null
+
+max_dd_kill: "0.10"
+max_dd_warn: "0.07"
+max_daily_loss: "0.02"
+risk_per_trade_max: "0.0075"
+gross_leverage_max: "1.0"
+max_ticker: "0.10"
+max_sector: "0.25"
+min_free_cash: "0.20"
+max_go_usage: "0.30"
+max_order_notional: "0.05"
+max_session_volume_participation: "0.05"
+
+risk_rate_stress_mult: "1.5"
+min_margin_buffer_mult: "1.5"
+margin_warn_extra_buffer_ratio: "0.5"
+# null = unverified against broker margin docs -> fail-closed for margin checks (TODO(VERIFY_MARGIN)).
+broker_force_close_sufficiency_ratio: null
+
+short_enabled: false
+max_abs_net_exposure: "1.0"
+max_abs_beta_to_index: "1.2"
+signal_cooldown_seconds: 300
+max_price_deviation_bps: "50"
+max_reject_streak: 5
+ntp_max_offset_ms: 100
+order_path_latency_budget_ms: 1000
+risk_check_p99_budget_ms: 5
+reconcile_cash_tolerance_rub: "0.01"
+reconcile_position_tolerance_lots: 0
+reconcile_interval_minutes: 5
+kill_switch_tech_reset_cooldown_minutes: 15
+
+stress:
+  equity_gap_1: "-0.10"
+  equity_gap_2: "-0.20"
+  ofz_rate_shock_bp: "300"
+  liquidity_participation_factor: "0.3"
+  go_stress_mult_min: "1.5"
+  go_stress_mult_max: "2.0"
+
+var:
+  ewma_lambda: "0.94"
+  confidence_levels: ["0.95", "0.99"]
+  horizon_days: 1
+  min_window_days: 250
+
+llm:
+  monthly_budget_rub: "3000"
+  max_signals_per_hour: 6
+  max_portfolio_risk_share: "0.25"
+  llm_short_allowed: false
+
+# ref: https://github.com/RussianInvestments/investAPI/blob/3eaf23a25f598fe483c913184acdbd9132bc68d2/src/docs/deadlines.md
+# verified: 2026-12-24 (ReplaceOrder / GetOperationsByCursor absent from table -> conservative 1500ms TODO(VERIFY_API))
+rpc_deadlines:
+  post_order_ms: 1500
+  cancel_order_ms: 1500
+  replace_order_ms: 1500
+  get_order_state_ms: 300
+  get_orders_ms: 500
+  get_accounts_ms: 300
+  get_margin_attributes_ms: 300
+  get_positions_ms: 1000
+  get_operations_by_cursor_ms: 1500
+  trading_schedules_ms: 300
+
+# ref: investAPI src/docs/limits.md (verified 2026-12-24), 30% headroom (factor ~0.70).
+# OrdersService combined conservative cap = 70/min (<= 100/min service cap AND <= 210/min postOrder*0.7).
+quotas:
+  api_docs_verified_at: 2026-12-24
+  max_ip_requests_per_second: "35"
+  max_orders_service_unary_per_minute: 70
+  max_marketdata_unary_per_minute: 420
+  max_instruments_unary_per_minute: 140
+  max_users_unary_per_minute: 70
+  max_operations_unary_per_minute: 140
+  max_operations_reports_per_minute: 4
+  max_stoporders_unary_per_minute: 35
+  max_marketdata_subscriptions_per_stream: 210
+  max_marketdata_streams: 11
+  max_orders_streams_per_method: 7
+  max_operations_streams_per_method: 1
+
+# Session-profile microstructure parameters (initial conservative assumptions; Phase 1 recalibration
+# follows non-weakening rules in assert_config_change_permitted). Applied only for enabled session profiles;
+# on Phase 0/1 defaults only MAIN is enabled (evening/weekend flags OFF).
+session_profiles:
+  morning:
+    max_quote_age_ms: 2000
+    max_session_volume_participation: "0.02"
+    max_spread_bps: "80"
+    max_slippage_bps: "40"
+  main:
+    max_quote_age_ms: 1000
+    max_session_volume_participation: "0.05"
+    max_spread_bps: "50"
+    max_slippage_bps: "25"
+  evening:
+    max_quote_age_ms: 2000
+    max_session_volume_participation: "0.02"
+    max_spread_bps: "80"
+    max_slippage_bps: "40"
+  weekend:
+    max_quote_age_ms: 3000
+    max_session_volume_participation: "0.01"
+    max_spread_bps: "150"
+    max_slippage_bps: "60"

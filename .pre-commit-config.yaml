@@ -1,0 +1,26 @@
+# Local pre-commit hooks using repo-local tools (uv) and gitleaks binary.
+# Install framework via `uv tool install pre-commit` then `pre-commit install` (optional locally;
+# all checks are mandatory in CI regardless of local hooks).
+repos:
+  - repo: local
+    hooks:
+      - id: gitleaks-staged
+        name: gitleaks protect (staged secrets scan)
+        entry: gitleaks protect --staged --redact --source .
+        language: system
+        pass_filenames: false
+      - id: ruff-check
+        name: ruff check
+        entry: uv run ruff check --fix src scripts tests migrations/env.py
+        language: system
+        pass_filenames: false
+      - id: ruff-format
+        name: ruff format
+        entry: uv run ruff format src scripts tests migrations/env.py
+        language: system
+        pass_filenames: false
+      - id: mypy-strict-core
+        name: mypy strict (core/risk/oms)
+        entry: uv run mypy --strict src/moex_agent/risk src/moex_agent/oms src/moex_agent/core
+        language: system
+        pass_filenames: false

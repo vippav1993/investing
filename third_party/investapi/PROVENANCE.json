@@ -1,0 +1,18 @@
+{
+  "repo": "https://github.com/RussianInvestments/investAPI",
+  "commit_sha": "3eaf23a25f598fe483c913184acdbd9132bc68d2",
+  "commit_date": "2025-11-07T10:15:50Z",
+  "verified_at": "2026-12-24",
+  "path": "src/docs/contracts/",
+  "files": [
+    "common.proto",
+    "instruments.proto",
+    "marketdata.proto",
+    "operations.proto",
+    "orders.proto",
+    "sandbox.proto",
+    "signals.proto",
+    "stoporders.proto",
+    "users.proto"
+  ]
+}

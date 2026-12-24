@@ -1,0 +1,110 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality-and-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      POSTGRES_USER: moex_owner
+      POSTGRES_DB: moex
+      APP_DB_USER: moex_app
+      # Ephemeral per-run CI-only test password (not a credential, exists only in throwaway runner):
+      POSTGRES_PASSWORD: ci-run-${{ github.run_id }}-${{ github.run_attempt }}
+      APP_DB_PASSWORD: ci-app-${{ github.run_id }}-${{ github.run_attempt }}
+      API_TOKEN: ci-api-${{ github.run_id }}
+      MOEX_REQUIRE_DB: "1"
+      HYPOTHESIS_PROFILE: ci
+      TRADING_ENV: paper
+    services:
+      db:
+        image: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
+        env:
+          POSTGRES_USER: ${{ env.POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
+          POSTGRES_DB: ${{ env.POSTGRES_DB }}
+          APP_DB_USER: ${{ env.APP_DB_USER }}
+          APP_DB_PASSWORD: ${{ env.APP_DB_PASSWORD }}
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.14.0"
+          enable-cache: true
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12.10"
+
+      - name: Install dependencies (frozen lockfile)
+        run: uv sync --frozen
+
+      - name: Create .env for compose and integration tests (CI runner only)
+        run: uv run python scripts/init_env.py --path .env
+
+      - name: gitleaks secret scan (pinned binary + SHA256)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --verbose --redact
+
+      - name: Ruff lint & format check
+        run: |
+          uv run ruff check src scripts tests migrations/env.py
+          uv run ruff format --check src scripts tests migrations/env.py
+
+      - name: Mypy strict on risk/oms/core and project check
+        run: |
+          uv run mypy --strict src/moex_agent/risk src/moex_agent/oms src/moex_agent/core
+          uv run mypy src/moex_agent scripts
+
+      - name: Import-linter contracts
+        run: uv run lint-imports pyproject.toml
+
+      - name: Alembic upgrade head on empty database
+        env:
+          DATABASE_URL: postgresql+psycopg://${{ env.POSTGRES_USER }}:${{ env.POSTGRES_PASSWORD }}@127.0.0.1:5432/${{ env.POSTGRES_DB }}
+        run: uv run alembic upgrade head
+
+      - name: Pytest (incl. PostgreSQL integration) + 100% branch coverage on Signal & OMS FSM
+        env:
+          DATABASE_URL: postgresql+psycopg://${{ env.POSTGRES_USER }}:${{ env.POSTGRES_PASSWORD }}@127.0.0.1:5432/${{ env.POSTGRES_DB }}
+        run: |
+          uv run pytest --cov=moex_agent --cov-branch --cov-report=json --cov-report=term-missing
+          uv run python scripts/check_module_coverage.py coverage.json
+
+  docker-compose-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Generate local .env (CI only)
+        run: python3 scripts/init_env.py
+      - name: Compose config validation
+        run: docker compose config -q
+      - name: Clean build, migrate and healthy startup
+        run: |
+          docker compose up -d --build --wait
+          docker compose ps
+          docker compose exec -T app alembic current
+          docker compose down -v

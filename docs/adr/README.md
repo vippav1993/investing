@@ -1,0 +1,12 @@
+# Индекс ADR (Фаза 0 — 8 архитектурных решений)
+
+| № | Файл | Тема |
+|---|---|---|
+| 0001 | [0001-mvp-stack.md](0001-mvp-stack.md) | Стек MVP (PostgreSQL 16 + Parquet + DuckDB), почему без Kafka/ClickHouse/Qdrant/Redis/K8s и количественные триггеры перехода; пиннинг образов по digest и `.proto` по commit SHA |
+| 0002 | [0002-ports-and-adapters.md](0002-ports-and-adapters.md) | Единый доменный путь, порты `MarketDataPort`/`ExecutionPort`/`ClockPort`/`BrokerPort`/`AuditPort`, 6 контрактов `import-linter`, изоляция `PaperExecutionAdapter` и пакета `agents` от `OrderIntent` |
+| 0003 | [0003-time-replay-ingest-seq-and-pit.md](0003-time-replay-ingest-seq-and-pit.md) | Время и `ClockPort`, монотонные часы против NTP-скачков, replay строго по `ingest_seq` с кассетами и UUIDv5, `available_ts`/`ingested_ts` в SQL, два ряда цен и T+1 |
+| 0004 | [0004-oms-wal-submission-unknown-tinvest.md](0004-oms-wal-submission-unknown-tinvest.md) | OMS state machine, WAL `synchronous_commit`, три ID T-Invest и история ID, клиринг FORTS, `SUBMISSION_UNKNOWN`, запрет авто-retry торговых POST, квоты с 20–30% запасом, расхождения доков (`30057`), `.proto` ловушки единиц и планок, песочница и дилерский рынок выходных |
+| 0005 | [0005-autonomy-l1-l2-l3-and-kill-switch.md](0005-autonomy-l1-l2-l3-and-kill-switch.md) | Уровни `L1`/`L2`/`L3`, одноразовое L2 подтверждение TTL 60 с к хешу ордера (атомарное в БД), kill-switch 4 режимов, переходы/сбросы, `EXIT_BLOCKED_BY_MARKET`, персистентность при рестарте и ИИС-3 |
+| 0006 | [0006-costs-cash-mcftr-taxes-and-iis3.md](0006-costs-cash-mcftr-taxes-and-iis3.md) | Комиссии за fill (не за ордер), спред/impact/шаг/целые лоты/cash drag, шорты (OFF), два ряда цен, свободный кэш с доходом денежного рынка, бенчмарки MCFTR и денежный рынок, T+1, unitized NAV, налоги и отделение льгот ИИС от Sharpe |
+| 0007 | [0007-llm-threat-model-isolation-sandbox-budget.md](0007-llm-threat-model-isolation-sandbox-budget.md) | Threat model LLM: статическая изоляция `agents`, prompt injection (многослойный программный фильтр), SSRF/редиректы/DNS rebinding, цитаты и `evidence_refs`, `knowledge_cutoff` и prospective shadow, бюджет 3000 ₽/мес и graceful degradation, Docker sandbox кода |
+| 0008 | [0008-engineering-dod-vs-quant-gate-lockbox-ntrials.md](0008-engineering-dod-vs-quant-gate-lockbox-ntrials.md) | Инженерный DoD ≠ квант-гейт, `REJECTED_BY_QUANT_GATE` в L1/paper без подгонки, пороги PSR/DSR, `n_trials` строго из `experiment_trials` (все запуски и иммутабельность), lockbox 6–12 мес. и одно необратимое открытие |

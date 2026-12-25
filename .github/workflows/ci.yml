@@ -34,13 +34,13 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB"
+          --health-cmd "pg_isready -U ${{ env.POSTGRES_USER }} -d ${{ env.POSTGRES_DB }}"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 20
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
@@ -49,15 +49,15 @@ jobs:
           enable-cache: true
 
       - name: Setup Python 3.12
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12.10"
+          python-version: "3.12.16"
 
       - name: Install dependencies (frozen lockfile)
         run: uv sync --frozen
 
-      - name: Create .env for compose and integration tests (CI runner only)
-        run: uv run python scripts/init_env.py --path .env
+      - name: Create .env matching CI service DB credentials
+        run: uv run python scripts/init_env.py --path .env --reuse-db-passwords
 
       - name: gitleaks secret scan (pinned binary + SHA256)
         run: |
@@ -97,7 +97,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Generate local .env (CI only)
         run: python3 scripts/init_env.py
       - name: Compose config validation

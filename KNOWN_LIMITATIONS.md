@@ -139,9 +139,9 @@
   Windows-хранилища этого компьютера. На чистом VPS вне корпоративной сети он безвреден (просто дополнительный
   корень), но администратор обязан убедиться, что это именно корпоративный корень организации (thumbprint в
   `ASSUMPTIONS.md`); скрипт экспорта прилагается.
-- **CI:** локально на этой машине нет GitHub Actions раннера — workflow `.github/workflows/ci.yml` написан,
-  все его команды выполнены локально вручную (ruff, mypy, import-linter, alembic, pytest+coverage+gitleaks,
-  docker compose build/up healthy), сам файл workflow здесь не исполнялся на сервере GitHub (`TODO` при
-  первом push в GitHub — проверить зелёный запуск Actions). `.pre-commit-config.yaml` использует локальные
-  `language: system` команды и путь к `gitleaks` из `PATH` (в CI используется скачивание бинаря по SHA-256,
-  поэтому CI от `.pre-commit` не зависит).
+- **CI:** workflow `.github/workflows/ci.yml` запускается в GitHub Actions на каждый push в `vippav1993/investing`
+  (актуальный статус запусков: https://github.com/vippav1993/investing/actions). Все команды шагов также
+  выполняются локально перед коммитом (ruff, mypy, import-linter, alembic, pytest+coverage+gitleaks,
+  docker compose build/up healthy). `.pre-commit-config.yaml` использует локальные `language: system` команды
+  и путь к `gitleaks` из `PATH` (в CI используется скачивание бинаря по SHA-256, поэтому CI от `.pre-commit`
+  не зависит).

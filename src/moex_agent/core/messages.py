@@ -300,7 +300,7 @@ type BusMessage = Annotated[
     Field(discriminator="msg_type"),
 ]
 
-BUS_ADAPTER: TypeAdapter[Any] = TypeAdapter(BusMessage)  # type: ignore[arg-type]
+BUS_ADAPTER: TypeAdapter[Any] = TypeAdapter(BusMessage)
 SIGNAL_ADAPTER: TypeAdapter[Signal] = TypeAdapter(Signal)
 
 __all__ = [

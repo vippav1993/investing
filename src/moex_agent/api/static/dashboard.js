@@ -2,6 +2,7 @@
 
 (function () {
   const STORAGE_KEY = "moex_agent_dash_api_key";
+  const ACCOUNT_STORAGE_KEY = "moex_agent_dash_account_id";
   const SIGNALS_LIMIT = 12;
   const TRADES_LIMIT = 10;
   const BARS_LIMIT = 160;
@@ -15,6 +16,13 @@
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
+  });
+  const mskShortFormatter = new Intl.DateTimeFormat("ru-RU", {
+    timeZone: "Europe/Moscow",
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
   });
   const mskTickFormatter = new Intl.DateTimeFormat("ru-RU", {
     timeZone: "Europe/Moscow",
@@ -42,6 +50,25 @@
     selectedTradeCycleId: null,
     barsData: null,
     seriesKind: "RAW",
+    signalsBasis: null,
+    tradesBasisSummary: null,
+    scenariosData: null,
+    selectedScenarioId: null,
+    dailyReport: null,
+    dailyMarkdown: "",
+    weeklyMarkdown: "",
+    contextData: null,
+    activeTab: "scenarios",
+    scenarioFilterAuthor: "",
+    scenarioFilterStatus: "",
+    scenarioFilterTicker: "",
+    scenarioTagFilter: "",
+    scenarioViewMode: "cards",
+    scenarioBarsCache: {},
+    scenarioChartLoading: {},
+    lastScenarioDetailSig: null,
+    autoRefreshEnabled: true,
+    autoRefreshInFlight: false,
   };
 
   function $(id) {
@@ -356,9 +383,13 @@
   async function loadContext() {
     try {
       const data = await apiGet("/internal/v1/analytics/context");
+      state.contextData = data;
       renderContext(data);
+      renderTodayHero();
       return true;
     } catch (err) {
+      state.contextData = null;
+      renderTodayHero();
       const ksBadge = $("ks-badge");
       ksBadge.className = "badge badge-warn";
       ksBadge.textContent = "Контекст: источник недоступен";
@@ -476,15 +507,22 @@
       state.signalsItems = data.items || [];
       state.signalsTotal = data.total || 0;
       state.signalsHasMore = Boolean(data.has_more);
+      state.signalsBasis = data.entry_basis_summary || null;
       setAlert($("signals-error"), null);
       renderSignalsTable(data.as_of);
+      renderSignalsBasisSummary();
       return true;
     } catch (err) {
+      state.signalsBasis = null;
       setAlert($("signals-error"), describeApiError(err), errorKind(err));
       singleRowMessage(
         $("signals-tbody"),
         6,
         "Список сигналов не обновлён из-за ошибки источника (см. предупреждение выше). Это НЕ «сигналов нет»."
+      );
+      clearNode($("signals-basis-summary"));
+      $("signals-basis-summary").appendChild(
+        el("p", "empty-state", "Сводка по основаниям скрыта: сервер не подтвердил согласованный снимок сигналов (прежние числа не оставляются на экране).")
       );
       $("signals-total-badge").textContent = "источник недоступен";
       $("signals-page-info").textContent = "данные не получены";
@@ -537,16 +575,25 @@
           : item.direction === "SHORT"
           ? "badge-danger"
           : "badge-neutral";
-      tdDir.appendChild(makeBadge(item.direction, dirClass));
+      const rat = item.rationale || null;
+      const opShort = rat && rat.action_short_ru ? rat.action_short_ru : item.direction;
+      const opBadge = makeBadge(opShort, dirClass);
+      opBadge.title = (rat && rat.direction_label_ru ? rat.direction_label_ru : item.direction) + " (код: " + item.direction + ")";
+      tdDir.appendChild(opBadge);
       tdDir.appendChild(el("div", null, item.ticker + " · " + item.class_code));
-      tdDir.appendChild(el("div", "muted", "источник: " + (item.source || "—")));
+      if (rat && rat.basis_label) {
+        const bDiv = el("div", "rationale-cell", "Основание: " + rat.basis_label);
+        bDiv.title = rat.text_ru || rat.basis_label;
+        tdDir.appendChild(bDiv);
+      }
+      tdDir.appendChild(el("div", "muted", "код: " + item.direction + " · " + (item.source || "—")));
       tr.appendChild(tdDir);
 
       const tdTime = el("td");
-      const genDiv = el("div", null, fmtIsoMsk(item.generated_at));
-      genDiv.title = "UTC: " + item.generated_at;
+      const genDiv = el("div", null, fmtTimeShortMsk(item.generated_at));
+      genDiv.title = "МСК: " + fmtIsoMsk(item.generated_at) + " · UTC: " + item.generated_at;
       tdTime.appendChild(genDiv);
-      const expDiv = el("div", "muted", "TTL до " + fmtIsoMsk(item.valid_until));
+      const expDiv = el("div", "muted", "TTL до " + fmtTimeShortMsk(item.valid_until));
       expDiv.title = "UTC valid_until: " + item.valid_until;
       tdTime.appendChild(expDiv);
       tdTime.appendChild(
@@ -555,15 +602,23 @@
       tr.appendChild(tdTime);
 
       const tdPrice = el("td");
-      tdPrice.appendChild(el("div", null, "ref: " + fmtDec(item.ref_price)));
+      const refDiv = el("div", null, "опора: " + fmtPriceClean(item.ref_price));
+      refDiv.title = "Точный ref_price (Decimal): " + item.ref_price;
+      tdPrice.appendChild(refDiv);
       if (item.max_entry_price !== null && item.max_entry_price !== undefined) {
-        tdPrice.appendChild(el("div", null, "cap: " + fmtDec(item.max_entry_price)));
+        const capDiv = el("div", null, "cap: " + fmtPriceClean(item.max_entry_price));
+        capDiv.title = "Точный max_entry_price: " + item.max_entry_price;
+        tdPrice.appendChild(capDiv);
       }
       if (item.min_entry_price !== null && item.min_entry_price !== undefined) {
-        tdPrice.appendChild(el("div", null, "min: " + fmtDec(item.min_entry_price)));
+        const minDiv = el("div", null, "min: " + fmtPriceClean(item.min_entry_price));
+        minDiv.title = "Точный min_entry_price: " + item.min_entry_price;
+        tdPrice.appendChild(minDiv);
       }
       if (item.invalidation_price !== null && item.invalidation_price !== undefined) {
-        tdPrice.appendChild(el("div", "muted", "инв.: " + fmtDec(item.invalidation_price)));
+        const invDiv = el("div", "muted", "инв.: " + fmtPriceClean(item.invalidation_price));
+        invDiv.title = "Точный invalidation_price (Decimal): " + item.invalidation_price;
+        tdPrice.appendChild(invDiv);
       }
       tr.appendChild(tdPrice);
 
@@ -656,9 +711,10 @@
         is_active: chain.is_active,
       });
       await selectSignal(normalized, false);
+      switchTab("signals");
       setAlert(
         $("global-banner"),
-        "Открыта карточка связанного сигнала " + signalId + " в блоке 1. Фильтр блока 2 не изменялся; связанные маркеры подсвечены на графике.",
+        "Открыта карточка связанного сигнала " + signalId + " на вкладке «Визуальные сигналы». Фильтр реестра сделок не изменялся.",
         "info"
       );
     } catch (err) {
@@ -701,6 +757,38 @@
       kvItem("as_of цепочки (UTC)", chain.as_of),
     ].forEach((node) => kv.appendChild(node));
     box.appendChild(kv);
+
+    const sr = chain.signal_rationale || (state.selectedSignalItem && state.selectedSignalItem.rationale) || null;
+    const basisCard = el("div", "basis-card");
+    basisCard.appendChild(el("div", "subsection-title", "Основание сигнала — на основании чего сформирована идея"));
+    const opRow = el("div", "chart-meta-line");
+    if (sr && sr.action_short_ru) {
+      opRow.appendChild(makeBadge("Операция: " + sr.action_short_ru, s.direction === "LONG" ? "badge-accent" : "badge-neutral"));
+    }
+    if (sr && sr.basis_label) {
+      opRow.appendChild(makeBadge(sr.basis_label, "badge-accent"));
+    }
+    basisCard.appendChild(opRow);
+    basisCard.appendChild(
+      el(
+        "p",
+        null,
+        sr && sr.text_ru
+          ? sr.text_ru
+          : s.invalidation_note || "Текстовое пояснение основания в сигнале не записано (поле invalidation_note пустое)."
+      )
+    );
+    basisCard.appendChild(
+      el(
+        "div",
+        "muted",
+        "Уровень инвалидации / риск-выход: " +
+          (s.invalidation_price !== null && s.invalidation_price !== undefined ? fmtDec(s.invalidation_price) + " ₽" : "—") +
+          " · горизонт сценария: " +
+          fmtDuration(s.horizon_seconds)
+      )
+    );
+    box.appendChild(basisCard);
 
     if (s.invalidation_note) {
       const invNote = el("p", "scope-note");
@@ -870,12 +958,13 @@
     box.appendChild(outcomeWrap);
 
     const linkBar = el("div", "link-list");
-    const btnShowTrades = el("button", "btn btn-small", "Показать связанные сделки в блоке 2 →");
+    const btnShowTrades = el("button", "btn btn-small", "Показать сделки этого сигнала на вкладке реестра →");
     btnShowTrades.type = "button";
     btnShowTrades.addEventListener("click", function () {
       state.linkedSignalFilter = s.signal_id;
       state.tradesOffset = 0;
       renderLinkedChip();
+      switchTab("trades");
       if (accountIdValue()) {
         loadTrades();
       } else {
@@ -1325,6 +1414,8 @@
       const cards = $("trades-summary-cards");
       clearNode(cards);
       cards.appendChild(el("div", "empty-state cards-empty", "Сводка сделок не считается без явного account_id."));
+      state.tradesBasisSummary = null;
+      renderTradesBasisSummary();
       return false;
     }
     try {
@@ -1363,6 +1454,8 @@
       );
       $("summary-scope-note").textContent =
         "Сводка недоступна из-за ошибки источника (см. предупреждение выше). Старые показатели и время предыдущего снимка скрыты.";
+      state.tradesBasisSummary = null;
+      renderTradesBasisSummary("Сводка по основаниям скрыта: источник не подтвердил снимок сделок.");
       return false;
     }
   }
@@ -1379,6 +1472,8 @@
 
   function renderTradesResponse(data) {
     renderSummaryCards(data.summary, data.as_of, data.trading_env);
+    state.tradesBasisSummary = (data.summary && data.summary.entry_basis_summary) || null;
+    renderTradesBasisSummary();
     renderTradesRows(data.trading_env);
   }
 
@@ -1521,6 +1616,13 @@
       tickDiv.appendChild(el("strong", null, t.ticker + " "));
       tickDiv.appendChild(el("span", "muted", t.class_code));
       tdDeal.appendChild(tickDiv);
+      const er = t.entry_rationale || null;
+      tdDeal.appendChild(el("div", "muted", "ПОКУПКА (вход)" + (t.status === "CLOSED" ? " → ПРОДАЖА (выход)" : " · позиция открыта")));
+      if (er && er.basis_label) {
+        const eb = el("div", "rationale-cell", er.basis_label);
+        eb.title = er.text_ru || er.basis_label;
+        tdDeal.appendChild(eb);
+      }
       tdDeal.appendChild(el("div", "muted", "режим сервиса: " + tradingEnv));
       tr.appendChild(tdDeal);
 
@@ -1535,11 +1637,11 @@
       tr.appendChild(tdStatus);
 
       const tdTime = el("td");
-      const oDiv = el("div", null, "откр: " + fmtIsoMsk(t.opened_at));
-      oDiv.title = "opened_at UTC: " + t.opened_at;
+      const oDiv = el("div", null, "вх: " + fmtTimeShortMsk(t.opened_at));
+      oDiv.title = "opened_at МСК: " + fmtIsoMsk(t.opened_at) + " · UTC: " + t.opened_at;
       tdTime.appendChild(oDiv);
-      const cDiv = el("div", "muted", isClosed && t.closed_at ? "закр: " + fmtIsoMsk(t.closed_at) : "закр: —");
-      cDiv.title = t.closed_at ? "closed_at UTC: " + t.closed_at : "позиция открыта";
+      const cDiv = el("div", "muted", isClosed && t.closed_at ? "вых: " + fmtTimeShortMsk(t.closed_at) : "ещё открыта");
+      cDiv.title = t.closed_at ? "closed_at МСК: " + fmtIsoMsk(t.closed_at) + " · UTC: " + t.closed_at : "позиция открыта";
       tdTime.appendChild(cDiv);
       tdTime.appendChild(el("div", "muted", "Δ " + fmtDuration(t.duration_seconds)));
       tr.appendChild(tdTime);
@@ -1642,6 +1744,21 @@
     cidLine.appendChild(el("span", "kv-key", "cycle_id:"));
     cidLine.appendChild(mono(t.cycle_id));
     box.appendChild(cidLine);
+
+    const trEr = detail.entry_rationale || (t.entry_rationale || null);
+    if (trEr) {
+      const tbc = el("div", "basis-card");
+      tbc.appendChild(el("div", "subsection-title", "Основание входа в эту сделку"));
+      const trBadges = el("div", "chart-meta-line");
+      trBadges.appendChild(makeBadge(trEr.action_ru || "ПОКУПКА", "badge-accent"));
+      trBadges.appendChild(makeBadge(trEr.basis_label || "Основание", "badge-neutral"));
+      tbc.appendChild(trBadges);
+      tbc.appendChild(el("p", null, trEr.text_ru || "—"));
+      if (trEr.exit_action_ru) {
+        tbc.appendChild(el("div", "muted", "Действие выхода: " + trEr.exit_action_ru));
+      }
+      box.appendChild(tbc);
+    }
 
     const kv = el("div", "kv-grid");
     [
@@ -1973,6 +2090,1598 @@
     );
   }
 
+  function appendRichCell(td, value) {
+    if (value && typeof value === "object" && value.nodeType === 1) {
+      td.appendChild(value);
+    } else {
+      td.textContent = value === null || value === undefined ? "—" : String(value);
+    }
+  }
+
+  function buildRichTable(headers, rowsCells) {
+    const wrap = el("div", "table-wrap");
+    const table = el("table", "data-table");
+    const thead = el("thead");
+    const htr = el("tr");
+    headers.forEach((h) => htr.appendChild(el("th", null, h)));
+    thead.appendChild(htr);
+    table.appendChild(thead);
+    const tbody = el("tbody");
+    rowsCells.forEach((cells) => {
+      const tr = el("tr");
+      cells.forEach((val) => {
+        const td = el("td");
+        appendRichCell(td, val);
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    return wrap;
+  }
+
+  function fmtBps(value) {
+    return value !== null && value !== undefined ? fmtDecShort(value, 2) + " б.п." : "—";
+  }
+
+  function fmtSignedBps(value) {
+    if (value === null || value === undefined) return "—";
+    const s = cleanDecString(value);
+    return (s !== null && s.charAt(0) !== "-" && s !== "0" ? "+" : "") + fmtDecShort(value, 2) + " б.п.";
+  }
+
+  function yesNoRu(v) {
+    return v === true ? "да" : v === false ? "нет" : "н/д";
+  }
+
+  function renderSignalsBasisSummary() {
+    const host = $("signals-basis-summary");
+    clearNode(host);
+    const b = state.signalsBasis;
+    if (!b || !Array.isArray(b.by_basis)) {
+      host.appendChild(el("p", "empty-state", "Сводка по основаниям входа не получена."));
+      return;
+    }
+    $("signals-basis-note").textContent =
+      (b.scope_ru || "") +
+      " Входных сигналов в расчёте: " +
+      String(b.signals_total_in_scope) +
+      (b.summary_truncated ? " (ВНИМАНИЕ: суммаризация ограничена первыми 5000 входных сигналов — сузьте фильтры)." : ".");
+    if (b.by_basis.length === 0) {
+      host.appendChild(el("p", "empty-state", "Под текущие фильтры не попало входных сигналов (LONG/SHORT). Сигналы выхода (FLAT) отображаются в таблице и карточке сигнала."));
+      return;
+    }
+    const rows = b.by_basis.map((r) => {
+      const tagCell = el("div");
+      tagCell.appendChild(el("strong", null, r.basis_label || r.basis_tag));
+      tagCell.appendChild(el("div", "muted", "тег: " + r.basis_tag));
+      return [
+        tagCell,
+        String(r.signals_count) + " (" + fmtDecShort(r.share_of_signals_pct, 2) + " %)",
+        String(r.risk_approved_count),
+        String(r.executed_count),
+        r.sample_text_ru || "—",
+      ];
+    });
+    host.appendChild(
+      buildRichTable(
+        ["Основание входа", "Сигналов (доля)", "Одобрено риском", "Исполнено", "Пример формулировки из сигнала"],
+        rows
+      )
+    );
+  }
+
+  function renderTradesBasisSummary(customMessage) {
+    const host = $("trades-basis-summary");
+    clearNode(host);
+    if (customMessage) {
+      host.appendChild(el("p", "empty-state", customMessage));
+      return;
+    }
+    const b = state.tradesBasisSummary;
+    if (!b || !Array.isArray(b.by_entry_basis) || b.by_entry_basis.length === 0) {
+      let msg = "Сводка по основаниям входа появится после загрузки реестра сделок по счёту.";
+      if (!accountIdValue()) {
+        msg = "Укажите account_id и нажмите «Применить счёт» — сводка по основаниям входа появится для выбранного счёта.";
+      } else if (state.tradesTotal === 0) {
+        msg = "По выбранному счёту и фильтрам логических сделок пока нет — основания появятся после первых исполненных входов.";
+      }
+      host.appendChild(el("p", "empty-state", msg));
+      return;
+    }
+    const rows = b.by_entry_basis.map((r) => {
+      const wr = r.win_rate_pct !== null && r.win_rate_pct !== undefined ? fmtDecShort(r.win_rate_pct, 2) + " %" : "— (нет закрытых)";
+      const avg = r.avg_net_return_bps !== null && r.avg_net_return_bps !== undefined ? fmtSignedBps(r.avg_net_return_bps) : "—";
+      return [
+        r.basis_label || r.basis_tag,
+        String(r.cycles_total),
+        String(r.closed_count) + " / " + String(r.open_count),
+        wr,
+        fmtSignedRub(r.closed_net_pnl_rub),
+        avg,
+      ];
+    });
+    host.appendChild(
+      buildRichTable(
+        ["Основание входа (ПОКУПКА)", "Всего циклов", "Закрыто / открыто", "Win-rate закрытых", "Чистый PnL закрытых", "Средний результат закрытых"],
+        rows
+      )
+    );
+    host.appendChild(el("p", "scope-note", b.scope_ru || ""));
+  }
+
+  function shortScenarioStatusRu(status) {
+    const map = {
+      COMPLETED_TARGET: "Закрыто по цели",
+      COMPLETED_STOP: "Закрыто по стопу",
+      COMPLETED_HORIZON: "По горизонту",
+      ENTRY_NOT_REACHED: "Лимит не взят",
+      ENTRY_TTL_EXPIRED: "Лимит снят по TTL",
+      CANCELLED_INVALIDATED: "Отменено до входа",
+      PENDING_ENTRY: "Ждёт лимита входа",
+      PENDING_HORIZON: "В позиции",
+      INSUFFICIENT_BARS: "Мало баров",
+      WATCH_COMPLETED: "Наблюдение завершено",
+      WATCH_OBSERVING: "Наблюдение идёт"
+    };
+    return map[status] || String(status || "—");
+  }
+
+  function fmtSignedDecShort(value, maxFrac) {
+    if (value === null || value === undefined) return "—";
+    const s = cleanDecString(value);
+    if (s === null) return "—";
+    return (s.charAt(0) !== "-" && s !== "0" ? "+" : "") + fmtDecShort(s, maxFrac);
+  }
+
+  function setupKindRu(kind) {
+    const map = {
+      TREND_PULLBACK: "Отскок / откат по тренду",
+      VOLUME_BREAKOUT: "Пробой / движение на всплеске объёма",
+      RETEST_SMA: "Ретест средней (SMA)",
+      MEAN_REVERSION: "Возврат к среднему (mean reversion)",
+      OVERSOLD_BOUNCE: "Отскок от перепроданности",
+      NEWS_CATALYST: "Новостной катализатор",
+      ABSTAIN_NOISE: "Воздержание / шум (без сетапа входа)",
+      DIRECTIONAL_VIEW: "Направленный взгляд (общий)",
+      LEGACY_V1: "Не классифицировано при записи (v1)"
+    };
+    return map[kind] || String(kind || "—");
+  }
+
+  function violationCodeRu(code) {
+    const map = {
+      STOP_INSIDE_NOISE_0_8_ATR: "Стоп ближе 0,8×ATR — внутри рыночного шума",
+      PLANNED_RR_BELOW_1_2: "Плановый R:R ниже 1,2 — цель не окупает риск"
+    };
+    return map[code] ? map[code] + " [" + code + "]" : String(code);
+  }
+
+  function dailyAccountIdValue() {
+    return $("daily-account-id").value.trim();
+  }
+
+  function fmtTimeShortMsk(iso) {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    return mskShortFormatter.format(d);
+  }
+
+  function fmtPriceClean(value) {
+    return value === null || value === undefined ? "—" : fmtDecShort(value, 4);
+  }
+
+  function fmtAxisPrice(n) {
+    if (!isFinite(n)) return "—";
+    return String(Number(n.toFixed(2)));
+  }
+
+  function fmtR(value) {
+    if (value === null || value === undefined) return "—";
+    const s = cleanDecString(value);
+    if (s === null) return "—";
+    const clean = s.length > 6 && s.indexOf(".") >= 0 ? cleanDecString(s.slice(0, s.indexOf(".") + 3)) || s : s;
+    const v = fmtDecShort(clean, 2);
+    return (v.charAt(0) !== "-" && v !== "0" ? "+" : "") + v + " R";
+  }
+
+  function switchTab(tabName) {
+    const tabs = {
+      scenarios: ["tab-btn-scenarios", "tab-panel-scenarios"],
+      outcomes: ["tab-btn-outcomes", "tab-panel-outcomes"],
+      signals: ["tab-btn-signals", "tab-panel-signals"],
+      trades: ["tab-btn-trades", "tab-panel-trades"]
+    };
+    if (!tabs[tabName]) tabName = "scenarios";
+    state.activeTab = tabName;
+    Object.keys(tabs).forEach((key) => {
+      const btn = $(tabs[key][0]);
+      const panel = $(tabs[key][1]);
+      if (!btn || !panel) return;
+      const active = key === tabName;
+      if (active) btn.classList.add("tab-btn-active");
+      else btn.classList.remove("tab-btn-active");
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      if (active) panel.classList.remove("hidden");
+      else panel.classList.add("hidden");
+    });
+    if (tabName === "signals") renderChart();
+  }
+
+  function ksModeRu(mode) {
+    const m = {
+      NORMAL: "Торговля в норме (NORMAL)",
+      HALT_NEW: "СТОП новых входов (HALT_NEW)",
+      CANCEL_ONLY: "Только отмена ордеров (CANCEL_ONLY)",
+      REDUCE_ONLY: "Только сокращение позиций (REDUCE_ONLY)"
+    };
+    return m[mode] || String(mode || "—");
+  }
+
+  function renderTodayHero() {
+    const host = $("today-hero-cards");
+    if (!host) return;
+    clearNode(host);
+    if (!state.token) {
+      host.appendChild(el("div", "empty-state cards-empty", "Токен не задан — подключитесь (или откройте через ярлык MOEX Дашборд), чтобы увидеть сводку дня."));
+      return;
+    }
+    const ctx = state.contextData;
+    const ks = ctx && ctx.kill_switch ? ctx.kill_switch : {};
+    const rec = ctx && ctx.reconcile ? ctx.reconcile : {};
+    const md = ctx && ctx.market_data ? ctx.market_data : {};
+    const ksMode = ks.mode || null;
+    addMetricCard(
+      host,
+      "Защита и режим",
+      ctx ? ksModeRu(ksMode) : "Контекст не получен",
+      "live_trading_enabled: " + (ctx ? String(ctx.live_trading_enabled) : "—") + " · режим: " + (ctx ? ctx.trading_env : "—"),
+      ksMode === "NORMAL" ? "pos-text" : "neg-text",
+      ksMode === "NORMAL" ? "card-pos" : "card-neg"
+    );
+    const unresolved = rec.unresolved_count !== undefined && rec.unresolved_count !== null ? Number(rec.unresolved_count) : null;
+    addMetricCard(
+      host,
+      "Сверка с брокером",
+      unresolved !== null ? String(unresolved) + " нерешённых" : "—",
+      rec.reconcile_confirmed_clean ? "последняя сверка чистая и подтверждена" : "время подтверждённой чистой сверки н/д · CRIT: " + String(rec.unresolved_critical_count !== undefined ? rec.unresolved_critical_count : "н/д"),
+      unresolved === 0 ? "pos-text" : unresolved !== null ? "neg-text" : "",
+      unresolved === 0 ? "card-pos" : "card-warn"
+    );
+    addMetricCard(
+      host,
+      "Последний бар в БД (МСК)",
+      md.last_bar_end_ts ? fmtTimeShortMsk(md.last_bar_end_ts) : "баров нет",
+      md.last_bar_end_ts ? "возраст от среза as_of: " + fmtDuration(md.last_bar_age_seconds) + " · UTC " + md.last_bar_end_ts : "PIT-ряд в базе пока пуст",
+      null,
+      null,
+      md.last_bar_end_ts || ""
+    );
+
+    const sd = state.scenariosData;
+    if (!sd || !sd.scorecard) {
+      addMetricCard(host, "Мои активные сценарии", "—", "журнал решений ещё не загружен или источник недоступен", null, "card-warn");
+      addMetricCard(host, "Завершённые сценарии и R", "—", "нет подтверждённого снимка журнала", null, null);
+      return;
+    }
+    const allItems = Array.isArray(sd.decisions) ? sd.decisions : [];
+    const myItems = allItems.filter((d) => d.author_kind === "KIMI_ANALYST");
+    const activeMy = myItems.filter((d) => {
+      const st = String(d.status || "");
+      return st.indexOf("PENDING_") === 0 || st === "WATCH_OBSERVING";
+    });
+    const myBuyWait = activeMy.filter((d) => d.action_code === "BUY" && d.status === "PENDING_ENTRY").length;
+    const mySellWait = activeMy.filter((d) => d.action_code === "SELL" && d.status === "PENDING_ENTRY").length;
+    const myWatchActive = activeMy.filter((d) => d.action_code === "WATCH").length;
+    const myActivePos = activeMy.filter((d) => d.status === "PENDING_HORIZON").length;
+    addMetricCard(
+      host,
+      "Мои сценарии в работе",
+      String(activeMy.length),
+      "из моих " + myItems.length + ": ждут входа BUY " + myBuyWait + (mySellWait ? " + прогноз SELL " + mySellWait : "") + " · в позиции " + myActivePos + " · WATCH " + myWatchActive,
+      null,
+      "card-pos"
+    );
+    const sc = sd.scorecard;
+    addMetricCard(
+      host,
+      "Завершённые сценарии и R",
+      String(sc.evaluated_trades_count || 0),
+      "win-rate: " + (sc.win_rate_pct !== null && sc.win_rate_pct !== undefined ? fmtDecShort(sc.win_rate_pct, 2) + " %" : "— (не 0%)") + " · средний R: " + fmtR(sc.mean_r_multiple) + " · WATCH: " + (sc.watch_total_count || 0),
+      null,
+      null
+    );
+  }
+
+  async function loadScenarios(opts) {
+    const isAuto = Boolean(opts && opts.fromAuto);
+    if (!state.token) return false;
+    let data = null;
+    try {
+      data = await apiGet("/internal/v1/analytics/scenarios", { limit: 200 });
+    } catch (err) {
+      state.scenariosData = null;
+      setAlert($("scenarios-error"), describeApiError(err), errorKind(err));
+      try {
+        renderScenarios({ preserveDetail: false });
+      } catch (renderErr) {
+        clearNode($("scenario-cards-list"));
+        $("scenario-cards-list").appendChild(el("p", "empty-state", "Данные не отображены из-за ошибки."));
+      }
+      return false;
+    }
+    state.scenariosData = data;
+    setAlert($("scenarios-error"), null);
+    try {
+      renderScenarios({ preserveDetail: isAuto, preserveScroll: isAuto });
+      return true;
+    } catch (renderErr) {
+      setAlert(
+        $("scenarios-error"),
+        "Ошибка отрисовки панели сценариев на странице (не ошибка API): " + (renderErr && renderErr.message ? String(renderErr.message) : "JS exception"),
+        "danger"
+      );
+      return false;
+    }
+  }
+
+  function renderAuthorComparison(container, sc) {
+    clearNode(container);
+    const byA = (sc && sc.by_author) || {};
+    const defs = [
+      { key: "KIMI_ANALYST", title: "Мои решения Kimi (неделя 1)", badge: "KIMI_ANALYST" },
+      { key: "DETERMINISTIC_RUBRIC", title: "Рубрика по объёму и тренду (сервер)", badge: "РУБРИКА" }
+    ];
+    const rows = defs.map((d) => {
+      const a = byA[d.key] || {};
+      const ba = a.by_action || {};
+      const c1 = el("div");
+      c1.appendChild(el("strong", null, d.title));
+      c1.appendChild(el("div", "muted", "метка в аудите: " + d.badge));
+      const wrCell = el("div");
+      wrCell.appendChild(
+        el(
+          "div",
+          null,
+          a.win_rate_pct !== null && a.win_rate_pct !== undefined
+            ? fmtDecShort(a.win_rate_pct, 2) + " %" + (a.small_sample ? " (мало n)" : "")
+            : "— (нет закрытых)"
+        )
+      );
+      wrCell.appendChild(
+        el(
+          "div",
+          "muted",
+          "стянутый: " +
+            (a.win_rate_shrunk_pct !== null && a.win_rate_shrunk_pct !== undefined ? fmtDecShort(a.win_rate_shrunk_pct, 2) + " %" : "—")
+        )
+      );
+      return [
+        c1,
+        String(a.decisions_total !== undefined ? a.decisions_total : 0),
+        String(ba.BUY || 0) + " / " + String(ba.SELL || 0) + " / " + String(ba.WATCH || 0),
+        String(a.evaluated_trades_count || 0) + " (побед: " + String(a.wins_count || 0) + ")",
+        wrCell,
+        fmtSignedBps(a.mean_net_bps),
+        fmtR(a.mean_r_multiple)
+      ];
+    });
+    container.appendChild(
+      buildRichTable(
+        ["Подход", "Всего решений", "BUY / SELL / WATCH", "Заверш. сделок", "Win-rate (сырой / стянутый)", "Средний net, б.п.", "Средний R"],
+        rows
+      )
+    );
+  }
+
+  function renderLimitEconomics(sc) {
+    const host = $("limit-economics-box");
+    clearNode(host);
+    if (!sc) {
+      host.appendChild(el("p", "empty-state", "Нет подтверждённых данных журнала решений."));
+      return;
+    }
+    const le = sc.limit_execution_economics || {};
+    const clean = sc.discipline_clean_scorecard || {};
+    const k = sc.shrink_prior_m0 !== null && sc.shrink_prior_m0 !== undefined ? fmtDecShort(sc.shrink_prior_m0, 0) : "20";
+    const minN = sc.small_sample_min_n !== null && sc.small_sample_min_n !== undefined ? sc.small_sample_min_n : 30;
+
+    const cards = el("div", "cards-grid");
+    addMetricCard(
+      cards,
+      "Win-rate со шринкажем к общему среднему",
+      sc.win_rate_shrunk_pct !== null && sc.win_rate_shrunk_pct !== undefined ? fmtDecShort(sc.win_rate_shrunk_pct, 2) + " %" : "—",
+      "сырой: " +
+        (sc.win_rate_pct !== null && sc.win_rate_pct !== undefined ? fmtDecShort(sc.win_rate_pct, 2) + " %" : "—") +
+        " · Wilson 95% ДИ: " +
+        (sc.win_rate_wilson95_low_pct !== null && sc.win_rate_wilson95_low_pct !== undefined
+          ? fmtDecShort(sc.win_rate_wilson95_low_pct, 2) + "–" + fmtDecShort(sc.win_rate_wilson95_high_pct, 2) + " %"
+          : "н/д") +
+        " · априор m₀=" + k,
+      null,
+      sc.win_rate_pct !== null && sc.win_rate_pct !== undefined ? null : "card-warn"
+    );
+    addMetricCard(
+      cards,
+      "Стресс издержек ×2",
+      fmtSignedBps(sc.mean_net_bps_cost2x),
+      "win-rate при двойных издержках: " +
+        (sc.win_rate_cost2x_pct !== null && sc.win_rate_cost2x_pct !== undefined ? fmtDecShort(sc.win_rate_cost2x_pct, 2) + " %" : "—") +
+        " · средний R: " + fmtR(sc.mean_r_cost2x) + " (базовый: " + fmtR(sc.mean_r_multiple) + ")",
+      pnlTextClass(sc.mean_net_bps_cost2x),
+      null
+    );
+    addMetricCard(
+      cards,
+      "Точка безубыточности win-rate",
+      sc.breakeven_win_rate_pct !== null && sc.breakeven_win_rate_pct !== undefined ? fmtDecShort(sc.breakeven_win_rate_pct, 2) + " %" : "—",
+      sc.breakeven_note_ru || "Минимальная доля побед при текущем соотношении среднего выигрыша и среднего убытка",
+      null,
+      null
+    );
+    addMetricCard(
+      cards,
+      "Исполнение лимиток (терминальные идеи)",
+      le.limit_terminal_count ? fmtDecShort(le.limit_entry_fill_rate_pct, 2) + " %" : "—",
+      "исполнено лимитом " + String(le.limit_filled_in_terminal_count || 0) + " из " + String(le.limit_terminal_count || 0) +
+        " · ещё не в паре сравнения: " + String(le.pending_or_unresolved_directional_count || 0),
+      null,
+      le.limit_terminal_count ? null : "card-warn"
+    );
+    addMetricCard(
+      cards,
+      "Неисполненные лимитки: упущено / сбережено",
+      String(le.missed_profitable_moves_count || 0) + " / " + String(le.avoided_losing_moves_count || 0),
+      "слева — упущенные прибыльные ходы немедленного входа, справа — сбережённые от убытка среди " + String(le.unfilled_terminal_count || 0) + " снятых лимиток",
+      null,
+      null
+    );
+    addMetricCard(
+      cards,
+      "Итог «лимит − немедленный вход»",
+      fmtSignedBps(le.limit_vs_immediate_total_delta_bps),
+      "сумма net по терминальным парам (1 условная позиция на идею): лимит " +
+        fmtSignedBps(le.limit_strategy_total_net_bps) + " против рынка " + fmtSignedBps(le.immediate_strategy_total_net_bps),
+      pnlTextClass(le.limit_vs_immediate_total_delta_bps),
+      null
+    );
+    host.appendChild(cards);
+    host.appendChild(el("p", "scope-note", le.scope_ru || ""));
+    host.appendChild(el("p", "scope-note", le.delta_note_ru || ""));
+
+    const planWrap = el("div", "sub-panel");
+    const pTitle = el("div", "subsection-title", "Дисциплина плана и отмены лимиток до входа");
+    planWrap.appendChild(pTitle);
+    const pvCount = Number(sc.process_violation_count || 0);
+    planWrap.appendChild(
+      makeBadge(
+        pvCount > 0 ? "Нарушений дисциплины плана: " + String(pvCount) : "Нарушений дисциплины плана не зафиксировано",
+        pvCount > 0 ? "badge-danger" : "badge-ok"
+      )
+    );
+    const pvLines = [
+      "Снято устаревших лимиток по TTL (ENTRY_TTL_EXPIRED): " + String(sc.entry_ttl_expired_count || 0) + " — после TTL более поздние касания цены не засчитываются как вход.",
+      "Отменено до входа при сломе тезиса закрытием (CANCELLED_INVALIDATED): " + String(sc.cancelled_invalidated_count || 0) + ".",
+      "Не дошло до лимита за всё окно без TTL-снятия: " + String(sc.entry_not_reached_count || 0) + " · недостаточно баров данных: " + String(sc.insufficient_bars_count || 0) + ".",
+      "Статистика только без нарушений процесса: сделок " + String(clean.evaluated_trades_count || 0) + ", win-rate " +
+        (clean.win_rate_pct !== null && clean.win_rate_pct !== undefined ? fmtDecShort(clean.win_rate_pct, 2) + " %" : "—") +
+        ", средний R " + fmtR(clean.mean_r_multiple) + ". Прибыль, полученная нарушением плана, не поощряется и здесь исключена."
+    ];
+    const ul = el("ul", "reason-list");
+    pvLines.forEach((t) => ul.appendChild(el("li", null, t)));
+    planWrap.appendChild(ul);
+    if (pvCount > 0 && Array.isArray(sc.process_violation_decisions)) {
+      const vRows = sc.process_violation_decisions.map((v) => [
+        String(v.ticker || "—") + " (" + String(v.action_code || "") + ")",
+        (v.codes || []).map((c) => violationCodeRu(c)).join("; "),
+        v.counts_in_win_rate ? "сделка состоялась — итог " + fmtR(v.r_multiple) + " (в чистую статистику не входит)" : "сделки в win-rate нет"
+      ]);
+      planWrap.appendChild(buildRichTable(["Решение", "Нарушение плана", "Исход"], vRows));
+    }
+    host.appendChild(planWrap);
+
+    const sliceWrap = el("div", "sub-panel");
+    sliceWrap.appendChild(el("div", "subsection-title", "Грубые срезы по режиму рынка и типу сетапа (с предохранителем n < " + String(minN) + ")"));
+    const buildSliceTable = (rows, firstHead) => {
+      if (!rows || rows.length === 0) return el("p", "muted", "Данных для срезов пока нет.");
+      const rCells = rows.map((r) => {
+        const wr = el("div");
+        wr.appendChild(el("div", null, r.win_rate_pct !== null && r.win_rate_pct !== undefined ? fmtDecShort(r.win_rate_pct, 2) + " %" : "—"));
+        wr.appendChild(el("div", "muted", "стянутый " + (r.win_rate_shrunk_pct !== null && r.win_rate_shrunk_pct !== undefined ? fmtDecShort(r.win_rate_shrunk_pct, 2) + " %" : "—")));
+        const wi =
+          r.win_rate_wilson95_low_pct !== null && r.win_rate_wilson95_low_pct !== undefined
+            ? fmtDecShort(r.win_rate_wilson95_low_pct, 1) + "–" + fmtDecShort(r.win_rate_wilson95_high_pct, 1) + " %"
+            : "н/д";
+        const nTxt = String(r.evaluated_trades_count || 0) + (r.small_sample ? " (мало n — не вывод!)" : "");
+        return [String(r.tag), String(r.decisions_count || 0), nTxt, wr, wi, fmtR(r.mean_r_multiple), fmtR(r.mean_r_shrunk)];
+      });
+      return buildRichTable([firstHead, "Решений", "Сделок n", "Win-rate", "Wilson 95% ДИ", "Средний R", "Стянутый R̄"], rCells);
+    };
+    sliceWrap.appendChild(el("div", "scope-note", "По режиму рынка на момент записи (REGIME_UNKNOWN_V1 — ранние записи v1, где режим не сохранялся):"));
+    sliceWrap.appendChild(buildSliceTable(sc.by_regime || [], "Режим"));
+    sliceWrap.appendChild(el("div", "scope-note", "По типу сетапа (setup_kind):"));
+    sliceWrap.appendChild(buildSliceTable(sc.by_setup || [], "Тип сетапа"));
+    host.appendChild(sliceWrap);
+  }
+
+  function renderTagOutcomesChart(sc) {
+    const host = $("tag-outcomes-chart");
+    clearNode(host);
+    const tags = (sc && Array.isArray(sc.by_tag) ? sc.by_tag : []).filter(
+      (t) => t.evaluated_trades_count > 0 && t.mean_r_multiple !== null && t.mean_r_multiple !== undefined
+    );
+    if (tags.length === 0) {
+      host.appendChild(
+        el(
+          "p",
+          "empty-state",
+          "Завершённых направленных сделок сценария пока нет — график среднего R по сценариям появится автоматически после первых закрытых исходов. Нулевые столбики не подставляются. Текущие статусы ожидания и качество WATCH видны в таблице ниже."
+        )
+      );
+      return;
+    }
+    const top = tags.slice(0, 12);
+    const maxAbs = Math.max(0.2, ...top.map((t) => Math.abs(Number(t.mean_r_multiple) || 0)));
+    const W = 860;
+    const rowH = 30;
+    const padT = 10;
+    const H = padT + top.length * rowH + 12;
+    const labelW = 290;
+    const valueW = 70;
+    const plotW = W - labelW - valueW - 24;
+    const zeroX = labelW + (plotW * maxAbs) / (2 * maxAbs);
+    const halfW = plotW / 2;
+    const svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, class: "tag-chart-svg", role: "img", "aria-label": "Средний результат R по сценариям" }, null);
+    svg.appendChild(svgEl("line", { x1: zeroX, y1: padT - 4, x2: zeroX, y2: H - padT, class: "axis-line" }));
+    top.forEach((t, idx) => {
+      const y = padT + idx * rowH + 5;
+      const rVal = Number(t.mean_r_multiple) || 0;
+      const barW = (Math.abs(rVal) / maxAbs) * halfW;
+      const x = rVal >= 0 ? zeroX : zeroX - barW;
+      const shortTag = t.tag.length > 38 ? t.tag.slice(0, 37) + "…" : t.tag;
+      const lbl = svgEl("text", { x: 6, y: y + 13, class: "sc-zone-label" }, shortTag);
+      svg.appendChild(lbl);
+      const rect = svgEl("rect", { x: x, y: y, width: Math.max(1, barW), height: rowH - 12, class: rVal >= 0 ? "sc-bar-pos" : "sc-bar-neg" }, null);
+      rect.appendChild(svgEl("title", null, t.tag + " · средний R: " + fmtR(t.mean_r_multiple) + " · сделок: " + t.evaluated_trades_count));
+      svg.appendChild(rect);
+      const tx = rVal >= 0 ? x + barW + 5 : x - 58;
+      svg.appendChild(svgEl("text", { x: tx, y: y + 13, class: "sc-zone-label" }, fmtR(t.mean_r_multiple)));
+    });
+    host.appendChild(svg);
+  }
+
+  function filteredScenarioItems(items) {
+    return items.filter((item) => {
+      if (state.scenarioFilterAuthor && item.author_kind !== state.scenarioFilterAuthor) return false;
+      if (state.scenarioFilterTicker && item.ticker !== state.scenarioFilterTicker) return false;
+      if (state.scenarioTagFilter && (item.tags || []).indexOf(state.scenarioTagFilter) < 0) return false;
+      const st = String(item.status || "");
+      if (state.scenarioFilterStatus === "open" && !(st.indexOf("PENDING_") === 0 || st === "WATCH_OBSERVING")) return false;
+      if (state.scenarioFilterStatus === "completed" && item.counts_in_win_rate !== true) return false;
+      if (state.scenarioFilterStatus === "not_reached" && !(st === "ENTRY_NOT_REACHED" || st === "ENTRY_TTL_EXPIRED" || st === "CANCELLED_INVALIDATED" || st === "INSUFFICIENT_BARS")) return false;
+      if (state.scenarioFilterStatus === "watch" && item.action_code !== "WATCH") return false;
+      return true;
+    });
+  }
+
+  function scenarioDetailSignature(item) {
+    return [
+      item.decision_id,
+      item.status,
+      item.net_bps,
+      item.mark_to_market_net_bps,
+      item.r_multiple,
+      item.mark_to_market_r,
+      item.bars_observed_in_window,
+      item.entry_fill_price,
+      item.exit_price
+    ].join("|");
+  }
+
+  function selectScenarioDecision(decisionId) {
+    state.selectedScenarioId = decisionId;
+    renderScenarios({ preserveDetail: false, preserveScroll: true });
+    const items = (state.scenariosData && state.scenariosData.decisions) || [];
+    const sel = items.find((d) => d.decision_id === decisionId);
+    if (sel) loadScenarioChartBars(sel, true);
+  }
+
+  function loadScenarioChartBars(item, forceReload) {
+    const uid = item.instrument_uid;
+    if (!uid || !state.token) return;
+    if (!forceReload && state.scenarioBarsCache[uid]) {
+      renderScenarioChartInto(item);
+      return;
+    }
+    if (state.scenarioChartLoading[uid]) return;
+    state.scenarioChartLoading[uid] = true;
+    apiGet("/internal/v1/analytics/market/bars", { instrument_uid: uid, timeframe: "1d", limit: 120 })
+      .then((data) => {
+        state.scenarioBarsCache[uid] = data;
+      })
+      .catch(() => {
+        state.scenarioBarsCache[uid] = { items: [], count: 0, error: true };
+      })
+      .finally(() => {
+        state.scenarioChartLoading[uid] = false;
+        if (state.selectedScenarioId === item.decision_id) renderScenarioChartInto(item);
+      });
+  }
+
+  function renderScenarioChartInto(item) {
+    const host = $("scenario-chart-host");
+    const noteNode = $("scenario-chart-note");
+    if (!host) return;
+    clearNode(host);
+    const svg = svgEl("svg", { viewBox: "0 0 860 360", width: "100%", role: "img", "aria-label": "График сценария с зонами стопа и цели" }, null);
+    const data = state.scenarioBarsCache[item.instrument_uid];
+
+    if (!data) {
+      svg.appendChild(svgEl("text", { x: 430, y: 180, class: "axis-label", "text-anchor": "middle" }, "Загрузка дневных баров инструмента из API…"));
+      host.appendChild(svg);
+      if (noteNode) noteNode.textContent = "Запрашиваем дневной PIT-ряд по instrument_uid этого решения.";
+      return;
+    }
+
+    const allBars = Array.isArray(data.items) ? data.items : [];
+    const bars = allBars.slice(-80);
+    if (bars.length === 0) {
+      svg.appendChild(svgEl("text", { x: 430, y: 180, class: "axis-label", "text-anchor": "middle" }, "В БД нет PIT-доступных баров timeframe=1d для этого instrument_uid на текущий as_of."));
+      host.appendChild(svg);
+      if (noteNode) noteNode.textContent = "График не подменяется демо-данными: баров 1d нет в ответе API.";
+      return;
+    }
+
+    const W = 860, H = 360, padL = 12, padR = 86, padT = 24, padB = 28;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const recTs = new Date(item.recorded_at_utc).getTime();
+    const startTimes = bars.map((b) => new Date(b.start_ts).getTime());
+    const endTimes = bars.map((b) => new Date(b.end_ts).getTime());
+    const tMin = Math.min(startTimes[0], isFinite(recTs) ? recTs - 6 * 3600 * 1000 : startTimes[0]);
+    const tMaxRaw = Math.max(endTimes[endTimes.length - 1], isFinite(recTs) ? recTs + 3 * 86400 * 1000 : endTimes[endTimes.length - 1]);
+    const tSpan = Math.max(1, tMaxRaw - tMin);
+    const xForTime = (t) => padL + plotW * (t - tMin) / tSpan;
+
+    const limitP = item.entry_limit_price !== null ? Number(item.entry_limit_price) : null;
+    const stopP = item.invalidation_price !== null && item.invalidation_price !== undefined ? Number(item.invalidation_price) : null;
+    const targetP = item.target_price !== null && item.target_price !== undefined ? Number(item.target_price) : null;
+    const refP = item.ref_price !== null && item.ref_price !== undefined ? Number(item.ref_price) : null;
+
+    let minP = Infinity, maxP = -Infinity;
+    bars.forEach((b) => {
+      const hi = Number(b.raw_high), lo = Number(b.raw_low);
+      if (isFinite(hi)) maxP = Math.max(maxP, hi);
+      if (isFinite(lo)) minP = Math.min(minP, lo);
+    });
+    [limitP, stopP, targetP, refP].forEach((v) => {
+      if (v !== null && isFinite(v)) {
+        minP = Math.min(minP, v);
+        maxP = Math.max(maxP, v);
+      }
+    });
+    if (!isFinite(minP) || !isFinite(maxP)) {
+      minP = 0; maxP = 1;
+    }
+    const pSpan = maxP - minP || Math.max(1, maxP * 0.01);
+    minP -= pSpan * 0.06;
+    maxP += pSpan * 0.06;
+    const yForPrice = (p) => padT + plotH * (1 - (p - minP) / (maxP - minP));
+
+    for (let g = 0; g <= 4; g += 1) {
+      const price = minP + (maxP - minP) * (g / 4);
+      const y = yForPrice(price);
+      svg.appendChild(svgEl("line", { x1: padL, y1: y, x2: W - padR, y2: y, class: "sc-grid-line" }));
+      svg.appendChild(svgEl("text", { x: W - padR + 4, y: y + 3, class: "sc-axis-text" }, fmtAxisPrice(price)));
+    }
+
+    const bw = Math.max(2, Math.min(7, (plotW / Math.max(10, bars.length)) * 0.65));
+    bars.forEach((b, idx) => {
+      const o = Number(b.raw_open), h = Number(b.raw_high), l = Number(b.raw_low), c = Number(b.raw_close);
+      const tMid = (startTimes[idx] + endTimes[idx]) / 2;
+      const cx = Math.max(padL + 2, Math.min(W - padR - 2, xForTime(tMid)));
+      svg.appendChild(svgEl("line", { x1: cx, y1: yForPrice(h), x2: cx, y2: yForPrice(l), class: "sc-wick" }));
+      const yTop = yForPrice(Math.max(o, c));
+      const bh = Math.max(1, Math.abs(yForPrice(o) - yForPrice(c)));
+      const rect = svgEl("rect", { x: cx - bw / 2, y: yTop, width: bw, height: bh, class: c >= o ? "sc-c-up" : "sc-c-down" }, null);
+      rect.appendChild(svgEl("title", null, "Бар " + String(b.start_ts).slice(0, 10) + " · O " + b.raw_open + " H " + b.raw_high + " L " + b.raw_low + " C " + b.raw_close));
+      svg.appendChild(rect);
+    });
+
+    const isWatch = item.action_code === "WATCH";
+    const decX = Math.max(padL + 2, Math.min(W - padR - 2, xForTime(isFinite(recTs) ? recTs : endTimes[endTimes.length - 1])));
+
+    if (!isWatch && limitP !== null && isFinite(limitP)) {
+      if (targetP !== null && isFinite(targetP)) {
+        const yA = yForPrice(Math.max(limitP, targetP)), yB = yForPrice(Math.min(limitP, targetP));
+        svg.appendChild(svgEl("rect", { x: decX, y: yA, width: Math.max(1, W - padR - decX), height: Math.max(1, yB - yA), class: "sc-target-zone" }));
+        if (W - padR - decX > 58) {
+          svg.appendChild(svgEl("text", { x: decX + 5, y: Math.max(yA + 12, (yA + yB) / 2 - 3), class: "sc-zone-label" }, "Цель"));
+        }
+      }
+      if (stopP !== null && isFinite(stopP)) {
+        const yA = yForPrice(Math.max(limitP, stopP)), yB = yForPrice(Math.min(limitP, stopP));
+        svg.appendChild(svgEl("rect", { x: decX, y: yA, width: Math.max(1, W - padR - decX), height: Math.max(1, yB - yA), class: "sc-stop-zone" }));
+        if (W - padR - decX > 58) {
+          svg.appendChild(svgEl("text", { x: decX + 5, y: Math.min(yB - 4, (yA + yB) / 2 + 10), class: "sc-zone-label" }, "Стоп"));
+        }
+      }
+    }
+
+    const levelLine = (val, cls) => {
+      if (val === null || !isFinite(val)) return;
+      const y = yForPrice(val);
+      svg.appendChild(svgEl("line", { x1: padL, y1: y, x2: W - padR, y2: y, class: cls }));
+    };
+    levelLine(refP, "sc-level-ref");
+    if (!isWatch) {
+      levelLine(limitP, "sc-level-limit");
+      levelLine(stopP, "sc-level-stop");
+      levelLine(targetP, "sc-level-target");
+    }
+
+    svg.appendChild(svgEl("line", { x1: decX, y1: padT - 4, x2: decX, y2: H - padB, class: "sc-decision-line" }));
+    const lblX = decX + 4 < W - padR - 70 ? decX + 4 : Math.max(padL, decX - 70);
+    svg.appendChild(svgEl("text", { x: lblX, y: 14, class: "sc-zone-label" }, "Решение →"));
+
+    host.appendChild(svg);
+    if (noteNode) {
+      const noteBase =
+        "Свечи RAW (1d) из /market/bars: последние " + bars.length + " PIT-баров (end_ts и available_ts ≤ as_of запроса " + fmtTimeShortMsk(data.as_of) + "). Фиолетовая линия — момент записи решения (" +
+        fmtTimeShortMsk(item.recorded_at_utc) + "). ";
+      noteNode.textContent = isWatch
+        ? noteBase + "Для WATCH зон сделки нет: мы отслеживаем изменение цены от опоры после решения и сравниваем с тем, чего избежало воздержание."
+        : noteBase + "Зелёная зона — путь к цели, красная — зона риска до стопа от лимита входа; полосы отрисованы справа от решения схематично для чтения уровней (окно считается в торговых барах, не по ширине зоны на экране).";
+    }
+  }
+
+  function renderTagChips(sc) {
+    const host = $("scenario-tag-chips");
+    clearNode(host);
+    if (!state.token || !sc) return;
+    const tags = Array.isArray(sc.by_tag) ? sc.by_tag : [];
+    const allBtn = el("button", "tag-chip" + (state.scenarioTagFilter ? "" : " tag-chip-active"), "Все теги");
+    allBtn.type = "button";
+    allBtn.addEventListener("click", function () {
+      state.scenarioTagFilter = "";
+      renderScenarios({ preserveDetail: false });
+      ensureBarsForSelected();
+    });
+    host.appendChild(allBtn);
+    tags.forEach((t) => {
+      const active = state.scenarioTagFilter === t.tag;
+      const b = el("button", "tag-chip" + (active ? " tag-chip-active" : ""), String(t.tag) + " (" + String(t.decisions_count) + ")");
+      b.type = "button";
+      b.title = "Показать решения только с тегом «" + t.tag + "» (клик повторно — сбросить фильтр тега)";
+      b.addEventListener("click", function () {
+        state.scenarioTagFilter = active ? "" : String(t.tag);
+        renderScenarios({ preserveDetail: false });
+        ensureBarsForSelected();
+      });
+      host.appendChild(b);
+    });
+  }
+
+  function ensureBarsForSelected() {
+    if (!state.scenariosData || !Array.isArray(state.scenariosData.decisions)) return;
+    const sel = state.scenariosData.decisions.find((d) => d.decision_id === state.selectedScenarioId);
+    if (sel) loadScenarioChartBars(sel, false);
+  }
+
+  function renderScenarioCards(container, items) {
+    const scrollTop = container.scrollTop;
+    clearNode(container);
+    items.forEach((item) => {
+      const card = el("div", "sc-card" + (item.decision_id === state.selectedScenarioId ? " sc-card-selected" : ""));
+      card.setAttribute("role", "button");
+      card.setAttribute("tabindex", "0");
+      card.setAttribute("aria-label", "Открыть сценарий " + item.ticker + " " + (item.action_short_ru || item.action_code));
+
+      const top = el("div", "sc-card-top");
+      const tLeft = el("div");
+      tLeft.appendChild(el("strong", null, item.ticker + " "));
+      tLeft.appendChild(el("span", "muted", item.class_code || ""));
+      top.appendChild(tLeft);
+      const stBadge = makeBadge(shortScenarioStatusRu(item.status), item.counts_in_win_rate ? (item.is_win ? "badge-ok" : "badge-danger") : "badge-neutral");
+      stBadge.title = item.status_label_ru || item.status;
+      top.appendChild(stBadge);
+      card.appendChild(top);
+
+      const bRow = el("div", "sc-badges-row");
+      const actCls = item.action_code === "BUY" ? "badge-accent" : item.action_code === "SELL" ? "badge-warn" : "badge-neutral";
+      bRow.appendChild(makeBadge(item.action_short_ru || item.action_code, actCls));
+      bRow.appendChild(makeBadge(item.author_kind === "KIMI_ANALYST" ? "Kimi" : "рубрика", item.author_kind === "KIMI_ANALYST" ? "badge-accent" : "badge-neutral"));
+      card.appendChild(bRow);
+
+      const lv = el("div", "sc-levels", "лимит " + fmtPriceClean(item.entry_limit_price) + " · стоп " + fmtPriceClean(item.invalidation_price) + " · цель " + fmtPriceClean(item.target_price));
+      lv.title = "Точные значения: limit=" + item.entry_limit_price + ", stop=" + item.invalidation_price + ", target=" + item.target_price + ", ref=" + item.ref_price;
+      card.appendChild(lv);
+
+      if (item.counts_in_win_rate) {
+        const rRow = el("div", "sc-result-row " + pnlTextClass(item.r_multiple !== null && item.r_multiple !== undefined ? item.r_multiple : item.net_bps), "Итог: " + fmtR(item.r_multiple) + " (" + fmtSignedBps(item.net_bps) + ")");
+        card.appendChild(rRow);
+      } else if (item.action_code === "WATCH") {
+        const wTxt = item.price_move_from_ref_bps !== null && item.price_move_from_ref_bps !== undefined
+          ? "Цена от опоры: " + fmtSignedBps(item.price_move_from_ref_bps)
+          : "Наблюдение: бары окна ещё не закрыты";
+        card.appendChild(el("div", "muted", wTxt));
+      } else if (item.mark_to_market_net_bps !== null && item.mark_to_market_net_bps !== undefined) {
+        card.appendChild(el("div", "muted", "Переоценка (вне итога): " + fmtR(item.mark_to_market_r) + " · " + fmtSignedBps(item.mark_to_market_net_bps)));
+      }
+
+      const tWrap = el("div", "scenario-tags");
+      (item.tags || []).slice(0, 3).forEach((tg) => {
+        const chip = el("button", "tag-chip", String(tg));
+        chip.type = "button";
+        chip.title = "Фильтровать журнал по сценарию «" + tg + "»";
+        chip.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          state.scenarioTagFilter = String(tg);
+          renderScenarios({ preserveDetail: false });
+          ensureBarsForSelected();
+        });
+        tWrap.appendChild(chip);
+      });
+      card.appendChild(tWrap);
+
+      const meta = el("div", "sc-card-meta", fmtTimeShortMsk(item.recorded_at_utc) + " МСК · окно " + String(item.horizon_bars) + " бар(ов), набрано " + String(item.bars_observed_in_window));
+      meta.title = "UTC записи: " + item.recorded_at_utc + " · клик по карточке открывает её справа, клик по тегу фильтрует список";
+      card.appendChild(meta);
+
+      card.addEventListener("click", function () {
+        selectScenarioDecision(item.decision_id);
+      });
+      card.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          selectScenarioDecision(item.decision_id);
+        }
+      });
+      container.appendChild(card);
+    });
+    container.scrollTop = scrollTop;
+  }
+
+  function renderScenarioTable(items) {
+    const tbody = $("scenarios-tbody");
+    clearNode(tbody);
+    if (items.length === 0) {
+      singleRowMessage(tbody, 6, "По текущим фильтрам нет решений — нажмите «Сбросить фильтры» (это фильтр, а не пустой журнал).");
+      return;
+    }
+    items.forEach((item) => {
+      const tr = el("tr");
+      if (item.decision_id === state.selectedScenarioId) tr.classList.add("row-selected");
+
+      const c0 = el("td");
+      c0.appendChild(el("strong", null, item.ticker + " "));
+      const actCls = item.action_code === "BUY" ? "badge-accent" : item.action_code === "SELL" ? "badge-warn" : "badge-neutral";
+      c0.appendChild(makeBadge(item.action_short_ru || item.action_code, actCls));
+      c0.appendChild(el("div", "muted", item.author_kind === "KIMI_ANALYST" ? "Kimi" : "рубрика"));
+      tr.appendChild(c0);
+
+      const c1 = el("td");
+      c1.appendChild(el("div", null, "лим: " + fmtPriceClean(item.entry_limit_price)));
+      c1.appendChild(el("div", "muted", "стоп: " + fmtPriceClean(item.invalidation_price) + " · цель: " + fmtPriceClean(item.target_price)));
+      tr.appendChild(c1);
+
+      const c2 = el("td");
+      const tt = String(item.thesis_ru || "");
+      const tdText = tt.length > 140 ? tt.slice(0, 140) + "…" : tt;
+      const tDiv = el("div", "rationale-cell", tdText);
+      tDiv.title = tt + " · теги: " + (item.tags || []).join(", ");
+      c2.appendChild(tDiv);
+      tr.appendChild(c2);
+
+      const c3 = el("td");
+      c3.appendChild(el("div", pnlTextClass(item.net_bps || item.mark_to_market_net_bps), item.counts_in_win_rate ? fmtR(item.r_multiple) : shortScenarioStatusRu(item.status)));
+      tr.appendChild(c3);
+
+      const c4 = el("td");
+      c4.appendChild(el("div", null, fmtTimeShortMsk(item.recorded_at_utc)));
+      c4.appendChild(el("div", "muted", String(item.bars_observed_in_window) + "/" + String(item.horizon_bars) + " баров"));
+      tr.appendChild(c4);
+
+      const c5 = el("td");
+      const btn = el("button", "btn btn-small", "Открыть");
+      btn.type = "button";
+      btn.addEventListener("click", function () {
+        selectScenarioDecision(item.decision_id);
+      });
+      c5.appendChild(btn);
+      tr.appendChild(c5);
+      tbody.appendChild(tr);
+    });
+  }
+
+  function renderScenarios(opts) {
+    const isAuto = Boolean(opts && opts.fromAuto);
+    const preserveDetail = Boolean(opts && opts.preserveDetail);
+    const preserveScroll = Boolean(opts && opts.preserveScroll);
+    const cardsHost = $("scenario-cards-list");
+    const savedCardsScroll = preserveScroll ? cardsHost.scrollTop : 0;
+
+    const data = state.scenariosData;
+    if (!data || !data.scorecard) {
+      const cards = $("scenarios-scorecards");
+      clearNode(cards);
+      cards.appendChild(el("div", "empty-state cards-empty", "Журнал решений недоступен — показатели скрыты (см. предупреждение выше)."));
+      clearNode($("scenarios-author-cards"));
+      $("scenarios-author-cards").appendChild(el("p", "empty-state", "Нет подтверждённых данных."));
+      clearNode($("scenarios-basis-breakdown"));
+      $("scenarios-basis-breakdown").appendChild(el("p", "empty-state", "Нет подтверждённых данных."));
+      clearNode($("tag-outcomes-chart"));
+      $("tag-outcomes-chart").appendChild(el("p", "empty-state", "Нет подтверждённых данных."));
+      clearNode(cardsHost);
+      cardsHost.appendChild(el("p", "empty-state", "Данные журнала недоступны — список не заполнен старыми значениями."));
+      singleRowMessage($("scenarios-tbody"), 6, "Данные журнала недоступны — таблица не заполнена старыми значениями.");
+      clearNode($("scenario-detail"));
+      $("scenario-detail").appendChild(el("p", "empty-state", "Данные карточки скрыты до успешной загрузки журнала."));
+      clearNode($("scenario-tag-chips"));
+      clearNode($("scenarios-rules-list"));
+      state.weeklyMarkdown = "";
+      clearNode($("limit-economics-box"));
+      $("limit-economics-box").appendChild(el("p", "empty-state", "Нет подтверждённых данных — показатели экономики лимитов скрыты."));
+      $("weekly-report-md").textContent = "Текст недельного отчёта скрыт: журнал решений не загружен.";
+      renderTodayHero();
+      return;
+    }
+
+    $("scenario-filter-author").value = state.scenarioFilterAuthor;
+    $("scenario-filter-status").value = state.scenarioFilterStatus;
+    $("scenario-filter-ticker").value = state.scenarioFilterTicker;
+
+    const allItems = Array.isArray(data.decisions) ? data.decisions : [];
+    $("btn-scenarios-view-mode").textContent = state.scenarioViewMode === "table" ? "Карточный вид" : "Табличный вид";
+    const tickerSet = [];
+    allItems.forEach((d) => {
+      if (d.ticker && tickerSet.indexOf(d.ticker) < 0) tickerSet.push(d.ticker);
+    });
+    tickerSet.sort();
+    const tKey = tickerSet.join(",");
+    const selTickerNode = $("scenario-filter-ticker");
+    if (selTickerNode.getAttribute("data-tickers-key") !== tKey) {
+      clearNode(selTickerNode);
+      const optAll = el("option", null, "Все тикеры");
+      optAll.setAttribute("value", "");
+      selTickerNode.appendChild(optAll);
+      tickerSet.forEach((t) => {
+        const o = el("option", null, t);
+        o.setAttribute("value", t);
+        selTickerNode.appendChild(o);
+      });
+      selTickerNode.setAttribute("data-tickers-key", tKey);
+    }
+    selTickerNode.value = state.scenarioFilterTicker;
+    if (selTickerNode.value !== state.scenarioFilterTicker) {
+      state.scenarioFilterTicker = "";
+      selTickerNode.value = "";
+    }
+
+    const sc = data.scorecard;
+    const ba = sc.by_action || {};
+    const byA = sc.by_author || {};
+    const kA = byA.KIMI_ANALYST || {};
+    const rA = byA.DETERMINISTIC_RUBRIC || {};
+    const cards = $("scenarios-scorecards");
+    clearNode(cards);
+    addMetricCard(
+      cards,
+      "Мои решения Kimi (журнал)",
+      String(kA.decisions_total !== undefined ? kA.decisions_total : 0),
+      "BUY: " + ((kA.by_action && kA.by_action.BUY) || 0) + " · SELL (прогноз): " + ((kA.by_action && kA.by_action.SELL) || 0) + " · WATCH: " + ((kA.by_action && kA.by_action.WATCH) || 0) + " · в списке ниже решений всего: " + String(data.scorecard_decisions_count || sc.decisions_total || 0),
+      null,
+      "card-pos"
+    );
+    addMetricCard(
+      cards,
+      "Win-rate завершённых (все подходы)",
+      sc.win_rate_pct !== null && sc.win_rate_pct !== undefined ? fmtDecShort(sc.win_rate_pct, 2) + " %" : "—",
+      sc.evaluated_trades_count ? "побед: " + sc.wins_count + " из " + sc.evaluated_trades_count : "нет завершённых сделок (не 0%)",
+      null,
+      sc.win_rate_pct !== null && sc.win_rate_pct !== undefined ? "card-pos" : "card-warn"
+    );
+    addMetricCard(
+      cards,
+      "Средний результат R",
+      fmtR(sc.mean_r_multiple),
+      "медиана R: " + fmtR(sc.median_r_multiple) + " · средний net: " + fmtSignedBps(sc.mean_net_bps),
+      pnlTextClass(sc.mean_r_multiple || sc.mean_net_bps),
+      null
+    );
+    addMetricCard(
+      cards,
+      "В работе (ожидание / позиция)",
+      String(sc.pending_count || 0),
+      "лимит не достигнут: " + (sc.entry_not_reached_count || 0) + " · мало баров: " + (sc.insufficient_bars_count || 0),
+      null,
+      null
+    );
+    addMetricCard(
+      cards,
+      "Воздержания WATCH",
+      String(sc.watch_total_count || 0),
+      "периодов завершено: " + (sc.watch_completed_count || 0) + " · цена падала: " + (sc.watch_completed_with_price_down_count || 0),
+      null,
+      null
+    );
+    addMetricCard(
+      cards,
+      "Рубрика сервера (для сравнения)",
+      String(rA.evaluated_trades_count || 0) + " сделок",
+      "из " + String(rA.decisions_total || 0) + " решений · win-rate: " + (rA.win_rate_pct !== null && rA.win_rate_pct !== undefined ? fmtDecShort(rA.win_rate_pct, 2) + " %" : "—") + " · средний R: " + fmtR(rA.mean_r_multiple),
+      null,
+      null
+    );
+
+    renderAuthorComparison($("scenarios-author-cards"), sc);
+    renderTagOutcomesChart(sc);
+    renderLimitEconomics(sc);
+    state.weeklyMarkdown = data.weekly_report_markdown ? String(data.weekly_report_markdown) : "";
+    $("weekly-report-md").textContent = state.weeklyMarkdown || "Сервер не вернул текст недельного отчёта.";
+
+    const bdHost = $("scenarios-basis-breakdown");
+    clearNode(bdHost);
+    const tags = Array.isArray(sc.by_tag) ? sc.by_tag : [];
+    if (tags.length === 0) {
+      bdHost.appendChild(el("p", "empty-state", "Решений с тегами пока нет."));
+    } else {
+      const rowsNodes = tags.map((t) => {
+        const cTag = el("div");
+        cTag.appendChild(el("strong", null, String(t.tag)));
+        if (t.small_sample) cTag.appendChild(el("div", "muted", "малая выборка n<30: выводы не делаем"));
+        const btn = el("button", "btn btn-small", "→ к решениям");
+        btn.type = "button";
+        btn.addEventListener("click", function () {
+          state.scenarioTagFilter = String(t.tag);
+          switchTab("scenarios");
+          renderScenarios({ preserveDetail: false });
+          ensureBarsForSelected();
+        });
+        const wrap = el("div");
+        wrap.appendChild(cTag);
+        wrap.appendChild(btn);
+        const wrBox = el("div");
+        wrBox.appendChild(
+          el("div", null, t.win_rate_pct !== null && t.win_rate_pct !== undefined ? fmtDecShort(t.win_rate_pct, 2) + " %" : "—")
+        );
+        wrBox.appendChild(
+          el(
+            "div",
+            "muted",
+            "стянутый: " +
+              (t.win_rate_shrunk_pct !== null && t.win_rate_shrunk_pct !== undefined ? fmtDecShort(t.win_rate_shrunk_pct, 2) + " %" : "—")
+          )
+        );
+        const watchTxt = t.watch_count === 0
+          ? "—"
+          : t.watch_completed_count > 0
+          ? "падала в " + String(t.watch_completed_down_count) + " из " + String(t.watch_completed_count)
+          : "наблюдается (" + String(t.watch_count) + ")";
+        return [
+          wrap,
+          String(t.decisions_count),
+          String(t.watch_count),
+          watchTxt,
+          String(t.evaluated_trades_count) + " (" + String(t.wins_count) + ")",
+          wrBox,
+          fmtSignedBps(t.mean_net_bps),
+          fmtR(t.mean_r_multiple)
+        ];
+      });
+      bdHost.appendChild(
+        buildRichTable(
+          ["Сценарий / тег и переход", "Всего решений", "WATCH", "Качество WATCH (падение цены)", "Сделок (побед)", "Win-rate (сырой / стянутый)", "Средний net, б.п.", "Средний R"],
+          rowsNodes
+        )
+      );
+    }
+
+    renderTagChips(sc);
+
+    const rulesHost = $("scenarios-rules-list");
+    clearNode(rulesHost);
+    (data.rules_ru || []).forEach((r) => rulesHost.appendChild(el("li", null, r)));
+
+    const filtered = filteredScenarioItems(allItems);
+    if (filtered.length > 0 && !filtered.some((d) => d.decision_id === state.selectedScenarioId)) {
+      state.selectedScenarioId = filtered[0].decision_id;
+    } else if (filtered.length === 0) {
+      state.selectedScenarioId = null;
+    }
+
+    if (state.scenarioViewMode === "table") {
+      cardsHost.classList.add("hidden");
+      $("scenario-table-wrap").classList.remove("hidden");
+      renderScenarioTable(filtered);
+    } else {
+      $("scenario-table-wrap").classList.add("hidden");
+      cardsHost.classList.remove("hidden");
+      if (filtered.length === 0) {
+        clearNode(cardsHost);
+        cardsHost.appendChild(
+          el("p", "empty-state", allItems.length === 0 ? "В журнале пока нет решений — записи появятся после первой фиксации сценариев на сервере." : "По текущим фильтрам нет решений — нажмите «Сбросить фильтры» (это фильтр, а не пустой журнал).")
+        );
+      } else {
+        renderScenarioCards(cardsHost, filtered);
+      }
+    }
+    $("scenario-table-wrap").scrollTop = preserveScroll ? $("scenario-table-wrap").scrollTop : 0;
+
+    const detailBox = $("scenario-detail");
+    if (state.selectedScenarioId) {
+      const sel = allItems.find((d) => d.decision_id === state.selectedScenarioId);
+      if (sel) {
+        const sig = scenarioDetailSignature(sel);
+        if (!preserveDetail || sig !== state.lastScenarioDetailSig || !detailBox.querySelector("#scenario-chart-host")) {
+          renderScenarioDetail(sel);
+        }
+        loadScenarioChartBars(sel, false);
+      }
+    } else {
+      clearNode(detailBox);
+      detailBox.appendChild(el("p", "empty-state", filtered.length === 0 && allItems.length > 0 ? "Ни одно решение не проходит выбранные фильтры. Нажмите «Сбросить фильтры», чтобы вернуться к списку." : "Решение не выбрано."));
+      state.lastScenarioDetailSig = null;
+    }
+
+    renderTodayHero();
+  }
+
+  function appendStringList(parent, title, items, emptyText) {
+    parent.appendChild(el("div", "subsection-title", title));
+    if (!items || items.length === 0) {
+      parent.appendChild(el("p", "muted", emptyText || "—"));
+      return;
+    }
+    const ul = el("ul", "reason-list");
+    items.forEach((x) => ul.appendChild(el("li", null, x)));
+    parent.appendChild(ul);
+  }
+
+  function renderScenarioDetail(item) {
+    const box = $("scenario-detail");
+    clearNode(box);
+    state.lastScenarioDetailSig = scenarioDetailSignature(item);
+
+    const head = el("div", "chart-meta-line");
+    const headLeft = el("div");
+    headLeft.appendChild(el("strong", null, item.ticker + " " + (item.class_code || "") + " · " + (item.action_short_ru || item.action_code)));
+    headLeft.appendChild(el("div", "muted", "записано " + fmtIsoMsk(item.recorded_at_utc) + " · " + (item.author_kind === "KIMI_ANALYST" ? "моё решение (Kimi)" : "серверная рубрика")));
+    head.appendChild(headLeft);
+    const stCls = item.counts_in_win_rate ? (item.is_win ? "badge-ok" : "badge-danger") : "badge-neutral";
+    head.appendChild(makeBadge(shortScenarioStatusRu(item.status), stCls));
+    box.appendChild(head);
+
+    const navRow = el("div", "link-list");
+    const btnSig = el("button", "btn btn-small", "Сигналы по этому тикеру →");
+    btnSig.type = "button";
+    btnSig.addEventListener("click", function () {
+      $("sig-ticker").value = item.ticker;
+      state.signalsOffset = 0;
+      switchTab("signals");
+      loadSignals().then((ok) => {
+        if (!ok) return;
+        const found = state.signalsItems.find((s) => s.instrument_uid === item.instrument_uid) || state.signalsItems[0];
+        if (found) selectSignal(found, false);
+      });
+    });
+    navRow.appendChild(btnSig);
+    const btnStat = el("button", "btn btn-small", "Статистика и отчёт дня →");
+    btnStat.type = "button";
+    btnStat.addEventListener("click", function () {
+      switchTab("outcomes");
+    });
+    navRow.appendChild(btnStat);
+    box.appendChild(navRow);
+
+    const pills = el("div", "level-pills");
+    const mkPill = (cls, label, val, exact) => {
+      const p = el("span", "level-pill " + cls, label + ": " + (val !== null && val !== undefined ? fmtPriceClean(val) + " ₽" : "—"));
+      if (exact !== null && exact !== undefined) p.title = "Точная строка Decimal: " + String(exact);
+      pills.appendChild(p);
+    };
+    mkPill("lp-ref", "Опора", item.ref_price, item.ref_price);
+    if (item.action_code !== "WATCH") {
+      mkPill("lp-entry", "Лимит входа", item.entry_limit_price, item.entry_limit_price);
+      mkPill("lp-stop", "Стоп (риск-выход)", item.invalidation_price, item.invalidation_price);
+      mkPill("lp-target", "Цель", item.target_price, item.target_price);
+    }
+    box.appendChild(pills);
+
+    const legend = el("div", "legend");
+    if (item.action_code !== "WATCH") {
+      legend.appendChild(el("span", "sc-leg-target", "Зона цели"));
+      legend.appendChild(el("span", "sc-leg-stop", "Зона риска (стоп)"));
+    }
+    legend.appendChild(el("span", "sc-leg-dec", "Фиолетовая линия — момент записи решения"));
+    legend.appendChild(el("span", "sc-ref-txt", "серый пунктир — опора"));
+    if (item.action_code !== "WATCH") {
+      legend.appendChild(el("span", "sc-lim-txt", "синий — лимит"));
+      legend.appendChild(el("span", "sc-stp-txt", "красный — стоп"));
+      legend.appendChild(el("span", "sc-tgt-txt", "зелёный — цель"));
+    }
+    box.appendChild(legend);
+
+    const chartHost = el("div", "chart-wrap");
+    chartHost.id = "scenario-chart-host";
+    box.appendChild(chartHost);
+    const chartNote = el("div", "chart-note");
+    chartNote.id = "scenario-chart-note";
+    box.appendChild(chartNote);
+    renderScenarioChartInto(item);
+    loadScenarioChartBars(item, false);
+
+    const rCards = el("div", "cards-grid");
+    if (item.counts_in_win_rate) {
+      addMetricCard(rCards, "Итог в R (после издержек)", fmtR(item.r_multiple), "1R = риск |вход − стоп| на 1 акцию · победа = net > 0", pnlTextClass(item.r_multiple || item.net_bps), item.is_win ? "card-pos" : "card-neg");
+      addMetricCard(rCards, "Нетто в б.п.", fmtSignedBps(item.net_bps), "брутто: " + fmtSignedBps(item.gross_bps) + " · вычтено издержек: " + fmtBps(item.round_trip_cost_bps), pnlTextClass(item.net_bps), null);
+    } else {
+      addMetricCard(
+        rCards,
+        item.action_code === "WATCH" ? "Решение WATCH (без сделки)" : (item.entry_reached ? "Сделка сценария не закрыта" : "Вход по лимиту ещё не состоялся"),
+        item.action_code === "WATCH" ? "—" : (item.entry_reached ? fmtR(item.mark_to_market_r) : "—"),
+        item.action_code === "WATCH"
+          ? "в win-rate торговых сделок не учитывается · ниже фактический ход цены от опоры"
+          : (item.entry_reached
+            ? "это промежуточная переоценка (" + fmtSignedBps(item.mark_to_market_net_bps) + "), в win-rate НЕ входит"
+            : "позиции нет и переоценки нет — ждём касания лимита (или снятия); в win-rate НЕ учитывается"),
+        null,
+        "card-warn"
+      );
+      addMetricCard(
+        rCards,
+        item.action_code === "WATCH" ? "Цена от опоры" : "Статус входа",
+        item.action_code === "WATCH" ? (item.price_move_from_ref_bps !== null && item.price_move_from_ref_bps !== undefined ? fmtSignedBps(item.price_move_from_ref_bps) : "—") : (item.entry_reached ? "лимит достигнут" : "лимит не коснулись"),
+        "набрано " + String(item.bars_observed_in_window) + " из " + String(item.horizon_bars) + " торговых баров окна",
+        item.action_code === "WATCH" ? pnlTextClass(item.price_move_from_ref_bps) : null,
+        null
+      );
+    }
+    const inP = item.entry_fill_price !== null && item.entry_fill_price !== undefined ? fmtPriceClean(item.entry_fill_price) : "—";
+    const outP = item.exit_price !== null && item.exit_price !== undefined ? fmtPriceClean(item.exit_price) : (item.mark_price !== null && item.mark_price !== undefined ? fmtPriceClean(item.mark_price) + " (марка)" : "—");
+    addMetricCard(rCards, "Цена входа → выход (модель)", inP + " → " + outP, "лимит исполнения: BUY min(лимит, open), SELL max(лимит, open)", null, null);
+    addMetricCard(rCards, "MFE / MAE по барам", fmtBps(item.mfe_bps) + " / " + fmtBps(item.mae_bps), "по high/low баров после бара входа (не по тикам)", null, null);
+    box.appendChild(rCards);
+
+    box.appendChild(el("p", "scope-note", item.outcome_note_ru || ""));
+
+    const planSub = el("div", "sub-panel");
+    planSub.appendChild(el("div", "subsection-title", "План лимитки, правила оценки, дисциплина и справочный размер"));
+    if (item.rules_version_ru) planSub.appendChild(el("p", "scope-note", item.rules_version_ru));
+    const pkv = el("div", "kv-grid");
+    [
+      kvItem("Версия правил оценки", "v" + String(item.rules_version || item.schema_version || 1) + " (зафиксирована при записи)"),
+      kvItem("Тип сетапа (setup_kind)", setupKindRu(item.setup_kind)),
+      kvItem("TTL лимитки", item.limit_ttl_bars !== null && item.limit_ttl_bars !== undefined ? String(item.limit_ttl_bars) + " торговых бара (затем снятие)" : "не задавался — правила v1 без TTL"),
+      kvItem("Буфер пробоя (очередь)", item.queue_buffer_bps !== null && item.queue_buffer_bps !== undefined ? fmtBps(item.queue_buffer_bps) : "не задавался — правила v1 (касание Low ≤ Limit)"),
+      kvItem("Отмена до входа (цена)", item.cancel_before_entry_price !== null && item.cancel_before_entry_price !== undefined ? fmtPriceClean(item.cancel_before_entry_price) + " ₽" : "—"),
+      kvItem("Плановый R:R", item.planned_rr !== null && item.planned_rr !== undefined ? fmtDecShort(item.planned_rr, 2) : "—"),
+      kvItem("Стоп в единицах ATR", item.stop_atr_mult !== null && item.stop_atr_mult !== undefined ? fmtDecShort(item.stop_atr_mult, 2) + " × ATR14" : "—"),
+      kvItem("Режим рынка при записи", item.regime_bucket || "—")
+    ].forEach((n) => pkv.appendChild(n));
+    planSub.appendChild(pkv);
+    if (item.invalidation_rule_ru) {
+      planSub.appendChild(el("p", "scope-note", "Условие инвалидации / отмены: " + item.invalidation_rule_ru));
+    }
+
+    if (item.process_violation) {
+      const pvHead = el("div");
+      pvHead.appendChild(makeBadge("Нарушение дисциплины плана (process_violation)", "badge-danger"));
+      planSub.appendChild(pvHead);
+      const pvList = Array.isArray(item.process_violation_ru) && item.process_violation_ru.length > 0
+        ? item.process_violation_ru
+        : (item.process_violation_codes || []).map((c) => violationCodeRu(c));
+      appendStringList(planSub, "Что нарушено в плане", pvList, "Код нарушения не расшифрован.");
+    }
+
+    const sizing = item.reference_position_sizing || {};
+    if (sizing.reference_lots !== null && sizing.reference_lots !== undefined) {
+      const szBox = el("p", "scope-note");
+      szBox.textContent =
+        "Справочный размер от стопа (не ордер): " + String(sizing.reference_lots) + " лот(ов) по " +
+        fmtDecShort(sizing.lot_size, 0) + " шт. = " + fmtRub(sizing.position_notional_rub) + " (" +
+        fmtDecShort(sizing.position_share_of_ref_cap_pct, 2) + "% эталонных 1 000 000 ₽) · риск на 1 лот с издержками " +
+        fmtRub(sizing.risk_per_lot_incl_cost_rub) + " при риск-бюджете " + fmtRub(sizing.risk_budget_rub) + ".";
+      planSub.appendChild(szBox);
+    } else if (sizing.reason_ru) {
+      planSub.appendChild(el("p", "muted", "Размер позиции: " + String(sizing.reason_ru)));
+    }
+    if (sizing.sizing_warning) planSub.appendChild(el("p", "scope-note", String(sizing.sizing_warning)));
+    if (Array.isArray(item.risk_flags_ru) && item.risk_flags_ru.length > 0) {
+      appendStringList(planSub, "Предупреждение: коррелированный риск с другими идеями", item.risk_flags_ru, "");
+    }
+    box.appendChild(planSub);
+
+    if (item.context_layers && item.context_layers.layers) {
+      const cl = item.context_layers;
+      const layersObj = cl.layers;
+      const wEff = cl.weights_effective || {};
+      const lSub = el("div", "sub-panel");
+      const lHead = el("div", "subsection-title", "Экспертные слои и их веса сейчас (без двойного счёта)");
+      lSub.appendChild(lHead);
+      const ensLine = el("p");
+      ensLine.appendChild(el("strong", null, "Балл согласия правил: " + (cl.ensemble_score !== null && cl.ensemble_score !== undefined ? fmtSignedDecShort(cl.ensemble_score, 4) : "—") + " · "));
+      ensLine.appendChild(el("span", null, cl.rule_posture_ru || ""));
+      ensLine.appendChild(document.createTextNode(" "));
+      ensLine.appendChild(makeBadge("p_up = не калибруется", "badge-neutral"));
+      lSub.appendChild(ensLine);
+
+      const layerKeys = ["trend_structure", "momentum_cluster", "volume_flow", "market_regime_and_rs", "news_noise_and_calendar"];
+      const lRows = layerKeys
+        .filter((lk) => layersObj[lk])
+        .map((lk) => {
+          const l = layersObj[lk];
+          const basis = l.disabled_reason || (Array.isArray(l.raw_evidence) && l.raw_evidence.length > 0 ? String(l.raw_evidence[0]) : "—");
+          return [
+            l.name_ru || lk,
+            l.score !== null && l.score !== undefined ? fmtSignedDecShort(l.score, 4) : "отключён",
+            l.data_quality !== null && l.data_quality !== undefined ? ratioToPctString(l.data_quality) + " %" : "—",
+            wEff[lk] !== null && wEff[lk] !== undefined ? ratioToPctString(wEff[lk]) + " %" : "—",
+            basis
+          ];
+        });
+      lSub.appendChild(buildRichTable(["Слой", "Балл слоя", "Качество данных", "Эффективный вес", "Причина / первый факт"], lRows));
+
+      const factsDet = el("details");
+      factsDet.appendChild(el("summary", null, "Все факты-основания каждого слоя (числа из БД на момент записи)"));
+      layerKeys
+        .filter((lk) => layersObj[lk])
+        .forEach((lk) => {
+          const l = layersObj[lk];
+          appendStringList(factsDet, l.name_ru || lk, l.raw_evidence || [], "Фактов нет.");
+        });
+      lSub.appendChild(factsDet);
+      if (cl.probability_note_ru) lSub.appendChild(el("p", "scope-note", cl.probability_note_ru));
+      if (cl.double_count_note_ru) lSub.appendChild(el("p", "scope-note", cl.double_count_note_ru));
+      box.appendChild(lSub);
+    }
+
+    const cols = el("div", "reasons-3col");
+    const bFor = el("div", "reason-box reason-box-for");
+    appendStringList(bFor, "За сценарий", item.for_reasons, "Аргументы «за» не записаны.");
+    const bAg = el("div", "reason-box reason-box-against");
+    appendStringList(bAg, "Против и риски", item.against_reasons, "Аргументы «против» не записаны.");
+    const bNo = el("div", "reason-box reason-box-noise");
+    appendStringList(bNo, "Шум и новости", item.noise_notes, "Отдельных заметок о шуме нет.");
+    cols.appendChild(bFor);
+    cols.appendChild(bAg);
+    cols.appendChild(bNo);
+    box.appendChild(cols);
+
+    const bc = el("div", "basis-card");
+    bc.appendChild(el("div", "subsection-title", "Полное обоснование, зафиксированное в момент записи"));
+    bc.appendChild(el("p", null, item.thesis_ru || "—"));
+    const tgWrap = el("div", "scenario-tags");
+    (item.tags || []).forEach((tg) => {
+      const chip = el("button", "tag-chip", String(tg));
+      chip.type = "button";
+      chip.title = "Перейти к списку решений с этим тегом";
+      chip.addEventListener("click", function () {
+        state.scenarioTagFilter = String(tg);
+        renderScenarios({ preserveDetail: false });
+        ensureBarsForSelected();
+      });
+      tgWrap.appendChild(chip);
+    });
+    bc.appendChild(tgWrap);
+    box.appendChild(bc);
+
+    const det = el("details", "sub-panel");
+    det.appendChild(el("summary", null, "Технические детали решения и точные значения Decimal / UTC / ID"));
+    const kv = el("div", "kv-grid");
+    [
+      kvItem("decision_id", item.decision_id),
+      kvItem("instrument_uid", item.instrument_uid),
+      kvItem("recorded_at_utc (UTC)", item.recorded_at_utc),
+      kvItem("client_request_id", item.client_request_id || "—"),
+      kvItem("ref_price (точно)", String(item.ref_price)),
+      kvItem("entry_limit_price (точно)", String(item.entry_limit_price)),
+      kvItem("invalidation_price (точно)", item.invalidation_price !== null ? String(item.invalidation_price) : "—"),
+      kvItem("target_price (точно)", item.target_price !== null && item.target_price !== undefined ? String(item.target_price) : "—"),
+      kvItem("entry_fill_price (точно)", item.entry_fill_price !== null && item.entry_fill_price !== undefined ? String(item.entry_fill_price) : "—"),
+      kvItem("exit_price (точно)", item.exit_price !== null && item.exit_price !== undefined ? String(item.exit_price) : "—"),
+      kvItem("net_bps / gross_bps (точно)", String(item.net_bps) + " / " + String(item.gross_bps)),
+      kvItem("r_multiple / mark_to_market_r", String(item.r_multiple) + " / " + String(item.mark_to_market_r)),
+      kvItem("Правило стопа", item.stop_rule_ru || "—"),
+      kvItem("Правило цели", item.target_rule_ru || "—"),
+      kvItem("Код статуса / exit_reason", String(item.status) + " / " + String(item.exit_reason || "—")),
+      kvItem("Обе точки одним баром", item.both_touched_same_bar ? "да (засчитан стоп)" : "нет")
+    ].forEach((n) => kv.appendChild(n));
+    det.appendChild(kv);
+
+    if (item.metrics) {
+      det.appendChild(el("div", "subsection-title", "Метрики рынка и шума на момент записи (исходные строки из БД)"));
+      const mkv = el("div", "kv-grid");
+      Object.keys(item.metrics).sort().forEach((k) => {
+        const v = item.metrics[k];
+        mkv.appendChild(kvItem(k, v !== null && v !== undefined ? String(v) : "н/д"));
+      });
+      det.appendChild(mkv);
+    }
+    box.appendChild(det);
+  }
+
+  function resetScenarioFilters() {
+    state.scenarioFilterAuthor = "";
+    state.scenarioFilterStatus = "";
+    state.scenarioFilterTicker = "";
+    state.scenarioTagFilter = "";
+    renderScenarios({ preserveDetail: false });
+    ensureBarsForSelected();
+  }
+
+  async function autoRefreshTick() {
+    if (!state.autoRefreshEnabled || !state.token || state.autoRefreshInFlight) return;
+    if (typeof document.visibilityState === "string" && document.visibilityState === "hidden") return;
+    state.autoRefreshInFlight = true;
+    try {
+      await loadContext();
+      await loadSignals();
+      if (accountIdValue()) {
+        await loadTrades();
+      }
+      const curItems = (state.scenariosData && state.scenariosData.decisions) || [];
+      const curSel = curItems.find((d) => d.decision_id === state.selectedScenarioId);
+      if (curSel) {
+        delete state.scenarioBarsCache[curSel.instrument_uid];
+      }
+      await loadScenarios({ fromAuto: true });
+      $("last-auto-refresh").textContent = "Обновлено в " + fmtTimeShortMsk(new Date().toISOString()) + " МСК (авто 30 с)";
+    } catch (e) {
+      // Individual loaders render their own honest error states; timer keeps working.
+    } finally {
+      state.autoRefreshInFlight = false;
+    }
+  }
+
+  function startAutoRefreshTimer() {
+    window.setInterval(function () {
+      autoRefreshTick();
+    }, 30000);
+  }
+
+  async function loadDailyReport() {
+    if (!state.token) return false;
+    const accountId = dailyAccountIdValue();
+    if (!accountId) {
+      setAlert($("daily-report-error"), "Укажите account_id для дневного отчёта (или нажмите «Взять счёт выше»).", "info");
+      return false;
+    }
+    const dateVal = $("daily-report-date").value || null;
+    const tz = $("daily-report-tz").value || "Europe/Moscow";
+    try {
+      const data = await apiGet("/internal/v1/analytics/daily-report", {
+        account_id: accountId,
+        date: dateVal,
+        timezone: tz,
+      });
+      state.dailyReport = data;
+      state.dailyMarkdown = data.markdown || "";
+      setAlert($("daily-report-error"), null);
+      renderDailyReport(data);
+      return true;
+    } catch (err) {
+      state.dailyReport = null;
+      state.dailyMarkdown = "";
+      setAlert($("daily-report-error"), describeApiError(err), errorKind(err));
+      const cards = $("daily-report-kpis");
+      clearNode(cards);
+      cards.appendChild(el("div", "empty-state cards-empty", "Отчёт не сформирован: сервер вернул ошибку (устарые карточки предыдущего запроса скрыты)."));
+      $("daily-report-md").textContent = "Markdown-отчёт недоступен — сервер не вернул подтверждённый отчёт.";
+      return false;
+    }
+  }
+
+  function renderDailyReport(data) {
+    const rep = data.report || {};
+    const navAndP = rep.nav_and_portfolio || {};
+    const nav = navAndP.nav || {};
+    const positions = navAndP.positions || {};
+    const cash = rep.day_cash_flows_rub || {};
+    const exe = rep.day_execution || {};
+    const risk = rep.risk || {};
+    const ksNow = rep.kill_switch_now || {};
+    const tca = nav.tca || {};
+
+    const cards = $("daily-report-kpis");
+    clearNode(cards);
+    addMetricCard(
+      cards,
+      "NAV на снимке отчёта",
+      fmtRub(nav.nav_rub),
+      "NAV полон: " + yesNoRu(nav.nav_complete) + " · unit NAV: " + (nav.series_unit_nav !== null && nav.series_unit_nav !== undefined ? fmtDecShort(nav.series_unit_nav, 6) : "н/д"),
+      null,
+      nav.nav_complete === false ? "card-warn" : null
+    );
+    addMetricCard(
+      cards,
+      "Позиции и закрытые циклы",
+      String(positions.open_positions_count !== undefined ? positions.open_positions_count : "н/д") + " откр. / " + String(positions.closed_cycles_observed_count !== undefined ? positions.closed_cycles_observed_count : "н/д") + " закр.",
+      "MCFTR за окно снимка (б.п.): " + (nav.benchmark_mcftr_return_bps !== null && nav.benchmark_mcftr_return_bps !== undefined ? fmtDecShort(nav.benchmark_mcftr_return_bps, 2) : "н/д"),
+      null,
+      null
+    );
+    addMetricCard(
+      cards,
+      "Изменение кассы за день",
+      fmtSignedRub(cash.net_cash_change_all_entries_rub),
+      "внешний ввод/вывод отдельно: " + fmtSignedRub(cash.external_net_flow_rub) + " · оборот: " + fmtRub(cash.turnover_principal_abs_rub),
+      pnlTextClass(cash.net_cash_change_all_entries_rub),
+      null
+    );
+    addMetricCard(
+      cards,
+      "Комиссии за день (cash_ledger)",
+      fmtRub(cash.commission_paid_positive_rub),
+      "биржевой сбор: " + fmtRub(cash.exchange_fee_paid_positive_rub) + " · fills за день: " + String(exe.fills_count || 0),
+      null,
+      null
+    );
+    addMetricCard(
+      cards,
+      "TCA отклонение от модели",
+      tca.mean_abs_deviation_bps !== null && tca.mean_abs_deviation_bps !== undefined ? fmtDecShort(tca.mean_abs_deviation_bps, 2) + " б.п." : "— (нет исполнений / модели)",
+      "в пределах порога: " + yesNoRu(tca.tca_within_threshold) + " · порог: " + fmtDecShort(tca.tca_max_mean_abs_deviation_bps, 2) + " б.п.",
+      null,
+      tca.tca_within_threshold === false ? "card-warn" : null
+    );
+    addMetricCard(
+      cards,
+      "Остановка торговли за сутки",
+      String(risk.risk_halt_minutes !== null && risk.risk_halt_minutes !== undefined ? fmtDecShort(risk.risk_halt_minutes, 2) : "н/д") + " мин",
+      "событий kill-switch в сутках: " + String(risk.kill_switch_events_in_day_count || 0) + " · нерешённых сверок сейчас: " + String(risk.reconcile_unresolved_now_for_account || 0),
+      null,
+      Number(risk.risk_halt_minutes || 0) > 0 ? "card-warn" : null
+    );
+    addMetricCard(
+      cards,
+      "Неавторизованные ордера",
+      String(rep.unauthorized_orders_total !== undefined ? rep.unauthorized_orders_total : "н/д"),
+      "должно быть 0 · kill-switch сейчас: " + (ksNow.mode || "н/д") + " · отчёт сформирован: " + fmtIsoMsk(rep.generated_at),
+      null,
+      rep.unauthorized_orders_total === 0 || rep.unauthorized_orders_total === "0" ? "card-pos" : "card-neg"
+    );
+    $("daily-report-md").textContent = state.dailyMarkdown || "Markdown пуст.";
+  }
+
+  function downloadTextFile(filename, text, mimeType) {
+    const blob = new Blob([text], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename || "report.txt";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 1000);
+  }
+
+  async function copyDailyMarkdown() {
+    const status = $("daily-copy-status");
+    if (!state.dailyMarkdown) {
+      status.textContent = "Нечего копировать — сначала сформируйте отчёт.";
+      return;
+    }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(state.dailyMarkdown);
+        status.textContent = "Markdown скопирован в буфер обмена.";
+        return;
+      }
+      status.textContent = "Буфер обмена браузером недоступен — выделите текст ниже и нажмите Ctrl+C.";
+    } catch (e) {
+      status.textContent = "Не удалось скопировать автоматически — выделите текст ниже и нажмите Ctrl+C.";
+    }
+  }
+
+  function mskTodayIsoDate() {
+    const ms = Date.now() + 3 * 3600 * 1000;
+    return new Date(ms).toISOString().slice(0, 10);
+  }
+
   async function refreshAll() {
     if (!state.token) {
       setAlert($("global-banner"), "Введите внутренний X-API-Key и нажмите «Подключиться» — без токена API вернёт 401 и никакие данные не запрашиваются.", "info");
@@ -1985,6 +3694,13 @@
       await Promise.all([loadTrades(), loadPortfolio()]);
     } else {
       await loadTrades();
+    }
+    await loadScenarios();
+    if (!$("daily-account-id").value.trim() && accountIdValue()) {
+      $("daily-account-id").value = accountIdValue();
+    }
+    if ($("daily-account-id").value.trim()) {
+      await loadDailyReport();
     }
     if (state.selectedSignalId) {
       const current =
@@ -2015,8 +3731,14 @@
 
   function disconnect() {
     sessionStorage.removeItem(STORAGE_KEY);
+    sessionStorage.removeItem(ACCOUNT_STORAGE_KEY);
     state.token = "";
     $("api-token").value = "";
+    $("account-id").value = "";
+    state.tradesTotal = 0;
+    state.tradesOffset = 0;
+    state.tradesHasMore = false;
+    $("trades-total-badge").textContent = "total: —";
     state.signalsItems = [];
     state.selectedSignalId = null;
     state.selectedSignalItem = null;
@@ -2040,6 +3762,57 @@
     $("trade-detail").appendChild(el("p", "empty-state", "Токен очищен — карточка скрыта."));
     clearNode($("portfolio-box"));
     $("portfolio-box").appendChild(el("p", "empty-state", "Токен очищен — сводка портфеля скрыта."));
+    state.signalsBasis = null;
+    state.tradesBasisSummary = null;
+    state.scenariosData = null;
+    state.selectedScenarioId = null;
+    state.dailyReport = null;
+    state.dailyMarkdown = "";
+    state.weeklyMarkdown = "";
+    state.contextData = null;
+    state.scenarioFilterAuthor = "";
+    state.scenarioFilterStatus = "";
+    state.scenarioFilterTicker = "";
+    state.scenarioTagFilter = "";
+    state.scenarioViewMode = "cards";
+    state.scenarioBarsCache = {};
+    state.scenarioChartLoading = {};
+    state.lastScenarioDetailSig = null;
+    $("scenario-filter-author").value = "";
+    $("scenario-filter-status").value = "";
+    $("scenario-filter-ticker").value = "";
+    switchTab("scenarios");
+    clearNode($("scenario-cards-list"));
+    $("scenario-cards-list").appendChild(el("p", "empty-state", "Токен очищен — список решений скрыт."));
+    clearNode($("scenario-tag-chips"));
+    clearNode($("tag-outcomes-chart"));
+    $("tag-outcomes-chart").appendChild(el("p", "empty-state", "Токен очищен — график скрыт."));
+    clearNode($("today-hero-cards"));
+    $("today-hero-cards").appendChild(el("div", "empty-state cards-empty", "Токен очищен — сводка дня скрыта."));
+    $("last-auto-refresh").textContent = "";
+    $("btn-scenarios-view-mode").textContent = "Табличный вид";
+    clearNode($("signals-basis-summary"));
+    $("signals-basis-summary").appendChild(el("p", "empty-state", "Токен очищен — сводка оснований скрыта."));
+    clearNode($("trades-basis-summary"));
+    $("trades-basis-summary").appendChild(el("p", "empty-state", "Токен очищен — сводка оснований сделок скрыта."));
+    clearNode($("scenarios-scorecards"));
+    $("scenarios-scorecards").appendChild(el("div", "empty-state cards-empty", "Токен очищен — показатели журнала скрыты."));
+    clearNode($("scenarios-author-cards"));
+    $("scenarios-author-cards").appendChild(el("p", "empty-state", "Токен очищен — данные скрыты."));
+    clearNode($("scenarios-basis-breakdown"));
+    $("scenarios-basis-breakdown").appendChild(el("p", "empty-state", "Токен очищен — данные скрыты."));
+    singleRowMessage($("scenarios-tbody"), 6, "Токен очищен — журнал решений скрыт до следующего подключения.");
+    clearNode($("scenario-detail"));
+    $("scenario-detail").appendChild(el("p", "empty-state", "Токен очищен — карточка решения скрыта."));
+    clearNode($("scenarios-rules-list"));
+    clearNode($("daily-report-kpis"));
+    $("daily-report-kpis").appendChild(el("div", "empty-state cards-empty", "Токен очищен — показатели дневного отчёта скрыты."));
+    $("daily-report-md").textContent = "Токен очищен — текст отчёта скрыт.";
+    clearNode($("limit-economics-box"));
+    $("limit-economics-box").appendChild(el("p", "empty-state", "Токен очищен — экономика лимитов скрыта."));
+    $("weekly-report-md").textContent = "Токен очищен — текст недельного отчёта скрыт.";
+    setAlert($("scenarios-error"), null);
+    setAlert($("daily-report-error"), null);
     renderLinkedChip();
     renderChart();
   }
@@ -2065,13 +3838,19 @@
       state.selectedTradeCycleId = null;
       state.linkedSignalFilter = null;
       state.linkedSignalIds = [];
+      if (accountIdValue()) sessionStorage.setItem(ACCOUNT_STORAGE_KEY, accountIdValue());
+      else sessionStorage.removeItem(ACCOUNT_STORAGE_KEY);
       renderLinkedChip();
       clearNode($("trade-detail"));
       $("trade-detail").appendChild(
         el("p", "empty-state", "Счёт изменён — выберите логическую сделку заново после загрузки реестра.")
       );
+      $("daily-account-id").value = accountIdValue();
+      state.tradesBasisSummary = null;
+      renderTradesBasisSummary("Загрузка реестра для выбранного счёта…");
       loadTrades();
       loadPortfolio();
+      if (state.token && accountIdValue()) loadDailyReport();
     }
     $("btn-apply-account").addEventListener("click", onAccountChange);
     $("btn-signals-refresh").addEventListener("click", function () {
@@ -2118,10 +3897,121 @@
       renderLinkedChip();
       loadTrades();
     });
+    $("btn-scenarios-refresh").addEventListener("click", function () {
+      if (!state.token) {
+        setAlert($("scenarios-error"), "Введите X-API-Key и нажмите «Подключиться», чтобы запросить журнал решений.", "info");
+        return;
+      }
+      state.scenarioBarsCache = {};
+      loadScenarios().then(function () {
+        ensureBarsForSelected();
+      });
+    });
+    ["scenarios", "outcomes", "signals", "trades"].forEach(function (tabKey) {
+      $("tab-btn-" + tabKey).addEventListener("click", function () {
+        switchTab(tabKey);
+      });
+    });
+    $("scenario-filter-author").addEventListener("change", function () {
+      state.scenarioFilterAuthor = $("scenario-filter-author").value;
+      renderScenarios({ preserveDetail: false });
+      ensureBarsForSelected();
+    });
+    $("scenario-filter-status").addEventListener("change", function () {
+      state.scenarioFilterStatus = $("scenario-filter-status").value;
+      renderScenarios({ preserveDetail: false });
+      ensureBarsForSelected();
+    });
+    $("scenario-filter-ticker").addEventListener("change", function () {
+      state.scenarioFilterTicker = $("scenario-filter-ticker").value;
+      renderScenarios({ preserveDetail: false });
+      ensureBarsForSelected();
+    });
+    $("btn-scenario-clear-filters").addEventListener("click", resetScenarioFilters);
+    $("btn-scenarios-view-mode").addEventListener("click", function () {
+      state.scenarioViewMode = state.scenarioViewMode === "table" ? "cards" : "table";
+      renderScenarios({ preserveDetail: false, preserveScroll: true });
+    });
+    $("chk-auto-refresh").addEventListener("change", function () {
+      state.autoRefreshEnabled = $("chk-auto-refresh").checked;
+    });
+    $("btn-daily-use-account").addEventListener("click", function () {
+      $("daily-account-id").value = accountIdValue();
+      if (state.token && accountIdValue()) loadDailyReport();
+    });
+    $("btn-daily-report-load").addEventListener("click", function () {
+      loadDailyReport();
+    });
+    $("daily-account-id").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        loadDailyReport();
+      }
+    });
+    $("btn-daily-md-download").addEventListener("click", function () {
+      if (!state.dailyReport) {
+        setAlert($("daily-report-error"), "Сначала сформируйте отчёт — файл скачивания ещё не подготовлен.", "info");
+        return;
+      }
+      downloadTextFile(
+        state.dailyReport.markdown_filename || "daily_report.md",
+        state.dailyMarkdown,
+        "text/markdown;charset=utf-8"
+      );
+    });
+    $("btn-daily-json-download").addEventListener("click", function () {
+      if (!state.dailyReport) {
+        setAlert($("daily-report-error"), "Сначала сформируйте отчёт — файл скачивания ещё не подготовлен.", "info");
+        return;
+      }
+      downloadTextFile(
+        state.dailyReport.json_filename || "daily_report.json",
+        JSON.stringify(state.dailyReport.report, null, 2) + "\n",
+        "application/json;charset=utf-8"
+      );
+    });
+    $("btn-daily-copy-md").addEventListener("click", copyDailyMarkdown);
+    $("btn-weekly-md-download").addEventListener("click", function () {
+      if (!state.weeklyMarkdown) {
+        setAlert($("scenarios-error"), "Текст недельного отчёта ещё не загружен — обновите журнал решений на вкладке «Мои сценарии».", "info");
+        return;
+      }
+      downloadTextFile("scenario_weekly_report.md", state.weeklyMarkdown, "text/markdown;charset=utf-8");
+    });
+  }
+
+  function consumeFragmentKey() {
+    const rawHash = window.location.hash || "";
+    if (rawHash.indexOf("#key=") !== 0) return null;
+    let parsed = "";
+    try {
+      parsed = decodeURIComponent(rawHash.slice(5).split("&")[0]);
+    } catch (e) {
+      parsed = "";
+    }
+    try {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    } catch (e) {
+      // History API unavailable: fragment is still never sent over HTTP.
+    }
+    return parsed || null;
   }
 
   document.addEventListener("DOMContentLoaded", function () {
+    $("daily-report-date").value = mskTodayIsoDate();
+    const savedAcc = sessionStorage.getItem(ACCOUNT_STORAGE_KEY);
+    if (savedAcc) $("account-id").value = savedAcc;
     bindEvents();
+    startAutoRefreshTimer();
+    const fromFragment = consumeFragmentKey();
+    if (fromFragment) {
+      sessionStorage.setItem(STORAGE_KEY, fromFragment);
+      state.token = fromFragment;
+      $("api-token").value = fromFragment;
+      updateAuthStatus("Токен принят из ссылки (#key=…) и сразу удалён из адресной строки; хранится только в sessionStorage этой вкладки.", false);
+      refreshAll();
+      return;
+    }
     const saved = sessionStorage.getItem(STORAGE_KEY);
     if (saved) {
       state.token = saved;

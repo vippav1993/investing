@@ -184,7 +184,10 @@ def test_baseline_signal_and_exit_are_deterministic() -> None:
         code_version="0123456789abcdef",
     )
     assert exit_signal is not None and exit_signal.direction == Direction.FLAT
-    assert "HORIZON" in (exit_signal.invalidation_note or "")
+    assert "горизонт удержания" in (exit_signal.invalidation_note or "")
+    assert signal.invalidation_note is not None
+    assert "Основание покупки" in signal.invalidation_note
+    assert "RSI(" in signal.invalidation_note
     assert BaselineParams().exit_sma_window < BaselineParams().trend_sma_window
 
 

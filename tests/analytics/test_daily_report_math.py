@@ -132,3 +132,51 @@ def test_markdown_renderer_handles_none_as_na_and_escapes_pipes() -> None:
     assert "risk_halt_minutes" in md
     assert "BOOT\\|OK" in md
     assert "None" not in md and "undefined" not in md
+
+
+def test_telegram_digest_is_plain_text_and_handles_none() -> None:
+    from moex_agent.analytics.daily_report import build_telegram_digest_ru
+
+    report = {
+        "report_date": "2026-12-25",
+        "timezone": "Europe/Moscow",
+        "account_id": "ACC-1",
+        "unauthorized_orders_total": 0,
+        "nav_and_portfolio": {
+            "nav": {"nav_rub": "1000000.50", "nav_complete": True},
+            "positions": {"open_positions_count": 1, "closed_cycles_observed_count": 2},
+        },
+        "day_cash_flows_rub": {"net_cash_change_all_entries_rub": "150.25"},
+        "risk": {"risk_halt_minutes": "0"},
+        "kill_switch_now": {"mode": "NORMAL", "trigger_code": "OK"},
+    }
+    txt = build_telegram_digest_ru(report)
+    assert "ЕЖЕДНЕВНЫЙ PAPER-ОТЧЁТ ЗА 2026-12-25" in txt
+    assert "н/д" in txt
+    assert "None" not in txt
+    assert "<b>" not in txt and "inline_keyboard" not in txt
+    assert "Неавторизованных ордеров" in txt
+    assert len(txt) < 3800
+
+
+def test_telegram_digest_marks_partial_day_window_when_sent_after_main_session() -> None:
+    from moex_agent.analytics.daily_report import build_telegram_digest_ru
+
+    base = {
+        "report_date": "2026-12-28",
+        "timezone": "Europe/Moscow",
+        "account_id": "ACC-1",
+        "unauthorized_orders_total": 0,
+        "day_window_utc": {
+            "start": "2026-12-27T21:00:00+00:00",
+            "end": "2026-12-28T21:00:00+00:00",
+        },
+        "nav_and_portfolio": {"nav": {"nav_rub": "1000000"}},
+    }
+    partial = dict(base, generated_at="2026-12-28T15:50:00+00:00")
+    txt = build_telegram_digest_ru(partial)
+    assert "Окно суток ещё не закрыто по полуночи" in txt
+
+    closed = dict(base, generated_at="2026-12-28T21:15:00+00:00")
+    txt2 = build_telegram_digest_ru(closed)
+    assert "Окно суток ещё не закрыто по полуночи" not in txt2

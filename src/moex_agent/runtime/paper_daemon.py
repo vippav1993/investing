@@ -195,6 +195,11 @@ def build_l2_outbox_card_handler(
             qty_lots=decision.qty_lots,
             limit_price=decision.limit_price,
             position_effect=decision.position_effect,
+            class_code=signal.class_code,
+            rationale_ru=signal.invalidation_note,
+            stop_price=signal.invalidation_price,
+            ref_price=signal.ref_price,
+            horizon_seconds=signal.horizon_seconds,
         )
         for user_id, chat_id in recipients:
             cfg = telegram_service.config

@@ -84,6 +84,11 @@ class L2OrderCard(BaseModel):
     qty_lots: int = Field(ge=1)
     limit_price: Decimal = Field(gt=0)
     position_effect: PositionEffect = PositionEffect.OPEN
+    class_code: str | None = Field(default=None, max_length=16)
+    rationale_ru: str | None = Field(default=None, max_length=1500)
+    stop_price: Decimal | None = Field(default=None, gt=0)
+    ref_price: Decimal | None = Field(default=None, gt=0)
+    horizon_seconds: int | None = Field(default=None, gt=0)
 
     def approval_hash(self) -> str:
         return compute_order_approval_hash(
@@ -509,6 +514,28 @@ def decode_l2_callback(data: str) -> UUID:
         raise TelegramL2Error("L2_CALLBACK_DATA_INVALID", "nonce hex invalid") from exc
 
 
+def _l2_operation_labels(card: L2OrderCard) -> tuple[str, str]:
+    if card.position_effect == PositionEffect.CLOSE:
+        if card.direction == Direction.SHORT:
+            return "ПОКУПКА", "ПОКУПКА — закрытие короткой позиции (шорта)"
+        return "ПРОДАЖА", "ПРОДАЖА — закрытие / сокращение открытой позиции"
+    if card.direction == Direction.LONG:
+        return "ПОКУПКА", "ПОКУПКА — открытие или увеличение длинной позиции"
+    if card.direction == Direction.SHORT:
+        return "ПРОДАЖА", "ПРОДАЖА — открытие короткой позиции (шорт, если разрешён риском)"
+    return "ПРОДАЖА", "ПРОДАЖА — выход из позиции по сигналу стратегии"
+
+
+def _horizon_text_ru(seconds: int) -> str:
+    if seconds % 86400 == 0:
+        return f"{seconds // 86400} торг. дн. ({seconds} сек)"
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600} ч ({seconds} сек)"
+    if seconds % 60 == 0:
+        return f"{seconds // 60} мин ({seconds} сек)"
+    return f"{seconds} сек"
+
+
 def build_l2_card_text(
     card: L2OrderCard,
     *,
@@ -516,31 +543,50 @@ def build_l2_card_text(
     ttl_seconds: int,
     risk_warning_ru: str = DEFAULT_RISK_WARNING_RU,
 ) -> str:
-    side_ru = (
-        "ПОКУПКА (LONG)"
-        if card.direction == Direction.LONG
-        else (
-            "ПРОДАЖА SHORT (SHORT)" if card.direction == Direction.SHORT else card.direction.value
+    short_op, detail_op = _l2_operation_labels(card)
+    limit_rule = "не выше" if short_op == "ПОКУПКА" else "не ниже"
+    ticker_line = f"Тикер: {card.ticker}" + (
+        f" (режим {card.class_code})" if card.class_code else ""
+    )
+    rationale = (card.rationale_ru or "").strip()
+    if rationale.startswith("OPERATOR_L2_DRILL_"):
+        rationale = (
+            "Операторский тестовый прогон контура L2 (drill): техническая проверка доставки "
+            "карточки и одноразового подтверждения человеком, а не торговая рекомендация стратегии."
         )
-    )
-    effect_ru = (
-        "Открытие/увеличение"
-        if card.position_effect == PositionEffect.OPEN
-        else "Закрытие/снижение"
-    )
+    if not rationale:
+        rationale = (
+            "Текстовое основание в сигнале не заполнено. Заявка сформирована правилом стратегии "
+            "по указанной цене и прошла проверку риск-ядра; подтверждать только после самостоятельной проверки."
+        )
+    rationale = rationale[:650]
+
     lines = [
-        "ЗАЯВКА НА ОДОБРЕНИЕ L2 (одноразовая)",
-        f"Тикер: {card.ticker} (UID {card.instrument_uid})",
-        f"Направление: {side_ru}",
-        f"Тип действия: {effect_ru}",
-        f"Количество: {card.qty_lots} лот(ов) по цене не хуже {format(card.limit_price, 'f')} RUB",
-        f"Счёт: {card.account_id}",
-        f"Код заявки (nonce): {str(nonce)[:13]}…",
-        f"Хеш заявки: {card.approval_hash()[:16]}…",
-        f"Срок действия кода: {ttl_seconds} сек (по серверным часам БД).",
-        "",
-        risk_warning_ru,
+        f"ЗАЯВКА L2 — {short_op} (одноразовое подтверждение)",
+        f"Операция: {detail_op}",
+        ticker_line,
+        f"Объём: {card.qty_lots} лот(ов)",
+        f"Лимит цены: {limit_rule} {format(card.limit_price, 'f')} ₽",
     ]
+    if card.ref_price is not None:
+        lines.append(f"Цена опоры сигнала: {format(card.ref_price, 'f')} ₽")
+    if card.stop_price is not None:
+        lines.append(f"Уровень риск-выхода (инвалидация): {format(card.stop_price, 'f')} ₽")
+    if card.horizon_seconds is not None:
+        lines.append(f"Горизонт сценария: {_horizon_text_ru(card.horizon_seconds)}")
+    lines.extend(
+        [
+            f"Счёт: {card.account_id}",
+            "",
+            "ОСНОВАНИЕ СДЕЛКИ:",
+            rationale,
+            "",
+            f"Срок действия кода: {ttl_seconds} сек (по серверным часам БД). После истечения срока заявка НЕ отправляется.",
+            risk_warning_ru,
+            "",
+            f"Диагностика: nonce {str(nonce)[:13]}… · хеш {card.approval_hash()[:16]}… · UID {card.instrument_uid}",
+        ]
+    )
     return "\n".join(lines)[:TELEGRAM_MESSAGE_TEXT_LIMIT]
 
 

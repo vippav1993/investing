@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MOEX-Agent — Визуальные сигналы и реестр сделок</title>
+  <title>MOEX-Agent — Терминал сценариев и аналитики сделок</title>
   <link rel="stylesheet" href="/dashboard/dashboard.css">
   <script src="/dashboard/dashboard.js" defer></script>
 </head>
 <body>
   <header class="topbar">
     <div class="brand-block">
-      <h1 class="app-title">MOEX-Agent · Контроль сигналов и сделок</h1>
+      <h1 class="app-title">MOEX-Agent · Терминал сценариев и сделок</h1>
       <p class="app-subtitle">Только чтение · без кнопок выставления, отмены и подтверждения ордеров · данные напрямую из API/БД</p>
     </div>
     <div class="status-badges" aria-label="Индикаторы состояния">
@@ -45,180 +45,375 @@
     <p class="telemetry-note" id="telemetry-note">Потоковая телеметрия стакана и RecoveryCoordinator пока не подключена к БД — зелёный индикатор «OK» не выставляется по одному лишь наличию строк в БД.</p>
     <div class="account-bar">
       <label for="account-id">Счёт (account_id)</label>
-      <input id="account-id" type="text" maxlength="64" autocomplete="off" placeholder="Введите account_id счёта (обязателен для реестра и портфеля)">
+      <input id="account-id" type="text" maxlength="64" autocomplete="off" placeholder="Введите account_id счёта (для сделок, портфеля и дневного отчёта)">
       <button id="btn-apply-account" type="button" class="btn">Применить счёт</button>
+      <label class="checkbox-label"><input id="chk-auto-refresh" type="checkbox" checked> Автообновление 30 с</label>
+      <span id="last-auto-refresh" class="muted"></span>
     </div>
   </section>
 
-  <main class="dashboard-grid">
-    <section id="signals-block" class="panel" aria-labelledby="signals-heading">
-      <div class="panel-header">
-        <div>
-          <div class="panel-kicker">Блок 1</div>
-          <h2 id="signals-heading" class="panel-title">Визуальные сигналы</h2>
+  <section class="today-hero panel-flat" aria-label="Сегодня за 30 секунд">
+    <div class="hero-head">
+      <strong>Сегодня за 30 секунд</strong>
+      <span class="muted">главное состояние и идеи — всегда на виду над вкладками</span>
+    </div>
+    <div id="today-hero-cards" class="cards-grid">
+      <div class="empty-state cards-empty">Подключитесь к API, чтобы увидеть сводку дня и активные сценарии.</div>
+    </div>
+  </section>
+
+  <nav class="tabs-bar" role="tablist" aria-label="Разделы аналитики">
+    <button id="tab-btn-scenarios" type="button" class="tab-btn tab-btn-active" role="tab" aria-selected="true" aria-controls="tab-panel-scenarios" data-tab="scenarios">Мои сценарии</button>
+    <button id="tab-btn-outcomes" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-panel-outcomes" data-tab="outcomes">Отчёт дня и основания</button>
+    <button id="tab-btn-signals" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-panel-signals" data-tab="signals">Визуальные сигналы</button>
+    <button id="tab-btn-trades" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-panel-trades" data-tab="trades">Реестр сделок</button>
+  </nav>
+
+  <main class="tabs-main">
+    <section id="tab-panel-scenarios" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-scenarios">
+      <section id="scenarios-panel" class="panel" aria-labelledby="scenarios-heading">
+        <div class="panel-header">
+          <div>
+            <div class="panel-kicker">Decision Track · неделя 1</div>
+            <h2 id="scenarios-heading" class="panel-title">Мои сценарии и решения агента</h2>
+          </div>
+          <button id="btn-scenarios-refresh" type="button" class="btn">Обновить журнал и исходы</button>
         </div>
-        <span id="signals-total-badge" class="badge badge-neutral">total: —</span>
-      </div>
+        <p class="scope-note"><strong>Журнал решений агента</strong> (Decision Track): каждая карточка слева — зафиксированное решение. Справа — график с зонами риска (красная) и цели (зелёная) от линии решения вправо, аргументы «за / против / шум» и результат в R и б.п. Журнал <strong>не выставляет ордера</strong>: исходы пересчитываются по дневным барам MOEX ISS после их закрытия.</p>
+        <div id="scenarios-error" class="inline-alert hidden" role="alert"></div>
 
-      <div class="filters-row">
-        <label>Тикер <input id="sig-ticker" type="text" maxlength="32" placeholder="SBER"></label>
-        <label>Стратегия <input id="sig-strategy" type="text" maxlength="64" placeholder="strategy_id"></label>
-        <label>Направление
-          <select id="sig-direction">
-            <option value="">Все</option>
-            <option value="LONG">LONG</option>
-            <option value="FLAT">FLAT</option>
-            <option value="SHORT">SHORT</option>
-          </select>
-        </label>
-        <label class="checkbox-label"><input id="sig-active-only" type="checkbox"> Только активные</label>
-        <button id="btn-signals-refresh" type="button" class="btn">Фильтр / обновить</button>
-      </div>
-
-      <div id="signals-error" class="inline-alert hidden" role="alert"></div>
-
-      <div class="chart-toolbar">
-        <div class="segmented" role="group" aria-label="Тип ценового ряда">
-          <button id="btn-series-raw" type="button" class="btn btn-seg btn-seg-active" aria-pressed="true">Сырые цены (RAW)</button>
-          <button id="btn-series-tr" type="button" class="btn btn-seg" aria-pressed="false">TOTAL_RETURN</button>
+        <div id="scenarios-scorecards" class="cards-grid" aria-label="Сводные метрики решений">
+          <div class="empty-state cards-empty">Показатели решений появятся после подключения токена.</div>
         </div>
-        <label>Таймфрейм
-          <select id="bars-timeframe">
-            <option value="1m">1m</option>
-            <option value="5m">5m</option>
-            <option value="15m">15m</option>
-            <option value="1h">1h</option>
-            <option value="1d">1d</option>
-          </select>
-        </label>
-        <button id="btn-bars-refresh" type="button" class="btn">Обновить график</button>
-      </div>
 
-      <div class="chart-meta-line">
-        <strong id="chart-instrument-label">Инструмент графика: не выбран</strong>
-        <span id="chart-series-label" class="series-tag">Ряд свечей: Сырые цены (RAW)</span>
-      </div>
-      <div class="legend" aria-label="Легенда графика">
-        <span><span class="lg-swatch lg-up"></span>рост (полая)</span>
-        <span><span class="lg-swatch lg-down"></span>падение (залитая)</span>
-        <span><span class="lg-line lg-sma20"></span>SMA20 TR</span>
-        <span><span class="lg-line lg-sma50"></span>SMA50 TR</span>
-        <span><span class="lg-tri"></span>маркер L / F / S — направление</span>
-        <span class="muted">· исходные цены fills и уровни сигнала — на сыром ряде · ATR(14) в тексте</span>
-      </div>
-      <div id="chart-note" class="chart-note muted">Выберите сигнал в таблице ниже — график загрузится по его instrument_uid.</div>
-      <div class="chart-wrap">
-        <svg id="signal-chart" viewBox="0 0 860 350" role="img" aria-label="Свечной график выбранного инструмента с сигналами и индикаторами"></svg>
-      </div>
+        <div class="filters-row scenario-filters">
+          <label>Подход
+            <select id="scenario-filter-author">
+              <option value="">Все подходы</option>
+              <option value="KIMI_ANALYST">Только Kimi (мои решения)</option>
+              <option value="DETERMINISTIC_RUBRIC">Только серверная рубрика</option>
+            </select>
+          </label>
+          <label>Статус
+            <select id="scenario-filter-status">
+              <option value="">Все статусы</option>
+              <option value="open">В работе (ожидание / позиция / наблюдение)</option>
+              <option value="completed">Завершённые сделки сценария</option>
+              <option value="not_reached">Лимит не взят / снят по TTL / отменён до входа / мало баров</option>
+              <option value="watch">Воздержания (WATCH)</option>
+            </select>
+          </label>
+          <label>Тикер
+            <select id="scenario-filter-ticker">
+              <option value="">Все тикеры</option>
+            </select>
+          </label>
+          <button id="btn-scenario-clear-filters" type="button" class="btn">Сбросить фильтры</button>
+          <button id="btn-scenarios-view-mode" type="button" class="btn">Табличный вид</button>
+        </div>
 
-      <div class="detail-box" id="signal-detail">
-        <p class="empty-state">Сигнал не выбран. Нажмите «Открыть» в строке сигнала ниже.</p>
-      </div>
+        <div id="scenario-tag-chips" class="tag-chips-bar"></div>
 
-      <div class="subsection-title">Реестр сигналов (серверная страница, один ряд на signal_id)</div>
-      <div class="table-wrap">
-        <table class="data-table" id="signals-table">
-          <thead>
-            <tr>
-              <th>Выбор</th>
-              <th>Направление / тикер</th>
-              <th>Сгенерирован (МСК) / TTL</th>
-              <th>Цены сигнала</th>
-              <th>Стадия / статус</th>
-              <th>Реальный PnL vs контрфакт.</th>
-            </tr>
-          </thead>
-          <tbody id="signals-tbody">
-            <tr><td colspan="6" class="empty-cell">Таблица ещё не загружена — введите токен и подключитесь.</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <div class="pager">
-        <button id="btn-sig-prev" type="button" class="btn">← Назад</button>
-        <span id="signals-page-info" class="pager-info">offset 0</span>
-        <button id="btn-sig-next" type="button" class="btn">Вперёд →</button>
-      </div>
+        <div class="scenario-workspace">
+          <div class="scenario-master">
+            <div id="scenario-cards-list" class="scenario-cards-list">
+              <p class="empty-state">Список решений загрузится после подключения.</p>
+            </div>
+            <div id="scenario-table-wrap" class="table-wrap hidden">
+              <table class="data-table" id="scenarios-table">
+                <thead>
+                  <tr>
+                    <th>Тикер / действие</th>
+                    <th>Уровни сценария</th>
+                    <th>Основание и теги</th>
+                    <th>Исход и результат</th>
+                    <th>Записано (МСК) / окно</th>
+                    <th>Подробно</th>
+                  </tr>
+                </thead>
+                <tbody id="scenarios-tbody">
+                  <tr><td colspan="6" class="empty-cell">Журнал загружается после подключения токена.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="detail-box scenario-detail-panel" id="scenario-detail">
+            <p class="empty-state">Выберите решение слева — здесь появятся график с зонами риска и цели, уровни, аргументы и метрики рынка.</p>
+          </div>
+        </div>
+
+        <details class="sub-panel">
+          <summary>Правила оценки исходов (PIT-окна, издержки, R-множитель, консерватизм)</summary>
+          <ul id="scenarios-rules-list" class="rules-list"></ul>
+        </details>
+      </section>
     </section>
 
-    <section id="trades-block" class="panel" aria-labelledby="trades-heading">
-      <div class="panel-header">
-        <div>
-          <div class="panel-kicker">Блок 2</div>
-          <h2 id="trades-heading" class="panel-title">Реестр с аналитикой сделок</h2>
+    <section id="tab-panel-outcomes" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-outcomes">
+      <section id="outcomes-panel" class="panel" aria-labelledby="outcomes-heading">
+        <div class="panel-header">
+          <div>
+            <div class="panel-kicker">Итоги и причины результата</div>
+            <h2 id="outcomes-heading" class="panel-title">Отчёт дня, основания и статистика сценариев</h2>
+          </div>
+          <span class="badge badge-neutral">WATCH — отдельно от сделок</span>
         </div>
-        <span id="trades-total-badge" class="badge badge-neutral">total: —</span>
-      </div>
 
-      <div id="linked-signal-chip" class="chip-bar hidden">
-        <span id="linked-signal-text"></span>
-        <button id="btn-clear-linked" type="button" class="btn btn-small">Показать все сделки счёта</button>
-      </div>
-
-      <div id="trades-error" class="inline-alert hidden" role="alert"></div>
-
-      <div id="trades-summary-cards" class="cards-grid" aria-label="Сводная аналитика сделок">
-        <div class="empty-state cards-empty">Сводка появится после подключения и выбора счёта (account_id).</div>
-      </div>
-      <p class="scope-note" id="summary-scope-note">Чистый PnL логических сделок считается сервером после комиссий fills и до налогов/дивидендов (поле net_pnl_scope); нереализованный результат показан отдельно и только как оценка.</p>
-
-      <div class="sub-panel portfolio-panel">
-        <div class="subsection-title">Портфель, касса и критерий живого paper</div>
-        <div id="portfolio-box" class="portfolio-box">
-          <p class="empty-state">Укажите account_id и нажмите «Применить счёт», чтобы загрузить портфель и критерий paper.</p>
+        <div class="sub-panel">
+          <div class="subsection-title">Сравнение подходов: мои решения Kimi vs серверная рубрика</div>
+          <div id="scenarios-author-cards"><p class="empty-state">Данные появятся после загрузки журнала на вкладке «Мои сценарии».</p></div>
         </div>
-      </div>
 
-      <div class="filters-row">
-        <label>Тикер <input id="trade-ticker" type="text" maxlength="32" placeholder="Все"></label>
-        <label>Статус
-          <select id="trade-status">
-            <option value="">Все (закрытые + открытые)</option>
-            <option value="CLOSED">Только закрытые (CLOSED)</option>
-            <option value="OPEN">Только открытые (OPEN)</option>
-          </select>
-        </label>
-        <label>Сортировка
-          <select id="trade-sort">
-            <option value="opened_at">По открытию (desc)</option>
-            <option value="closed_at">По закрытию (desc)</option>
-          </select>
-        </label>
-        <button id="btn-trades-refresh" type="button" class="btn">Обновить реестр</button>
-      </div>
+        <div class="sub-panel">
+          <div class="subsection-title">Сценарии по тегам: какие сценарии дают результат, а какие шумят</div>
+          <p class="scope-note">Кнопка «→ к решениям» в строке открывает решения этого тега на вкладке «Мои сценарии». В таблице отдельно показано, сколько WATCH-наблюдений завершилось и в какой доле из них цена действительно падала (качество отказа от сделки).</p>
+          <div id="tag-outcomes-chart" class="tag-outcomes-chart"><p class="empty-state">График появится после первых завершённых сделок сценариев.</p></div>
+          <div id="scenarios-basis-breakdown"><p class="empty-state">Данные не загружены.</p></div>
+        </div>
 
-      <div class="table-wrap">
-        <table class="data-table" id="trades-table">
-          <thead>
-            <tr>
-              <th>Сделка / тикер</th>
-              <th>Статус / объём</th>
-              <th>Время (МСК)</th>
-              <th>VWAP вх. / вых.</th>
-              <th>Комиссии</th>
-              <th>Реализ. PnL ₽</th>
-              <th>Нереализ. (оценка)</th>
-              <th>Сигналы</th>
-            </tr>
-          </thead>
-          <tbody id="trades-tbody">
-            <tr><td colspan="8" class="empty-cell">Укажите account_id и подключитесь с действительным токеном.</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <div class="pager">
-        <button id="btn-trades-prev" type="button" class="btn">← Назад</button>
-        <span id="trades-page-info" class="pager-info">offset 0</span>
-        <button id="btn-trades-next" type="button" class="btn">Вперёд →</button>
-      </div>
+        <div class="sub-panel">
+          <div class="subsection-title">Экономика лимитного входа и стресс-тесты результата</div>
+          <p class="scope-note">Сравниваем стратегию лимитной заявки с немедленным входом по рынку на одних и тех же идеях, у которых завершились оба исхода. Отдельно показаны издержки ×2, точка безубыточности, шринкаж win-rate и дисциплина плана.</p>
+          <div id="limit-economics-box"><p class="empty-state">Данные появятся после загрузки журнала решений.</p></div>
+        </div>
 
-      <div class="detail-box" id="trade-detail">
-        <p class="empty-state">Логическая сделка не выбрана. Нажмите кнопку цикла в таблице выше, чтобы увидеть индивидуальные fills, проводки и сверку с леджером.</p>
-      </div>
+        <div class="sub-panel">
+          <div class="subsection-title">Недельный разбор «Что работает сейчас» (со шринкажем и предохранителями выборки)</div>
+          <p class="scope-note">Генерируется сервером из журнала решений (по пятницам сохраняется и в <code>/opt/reports/weekly/</code> на сервере). Показывает сырые и стянутые к общему среднему оценки, интервалы Уилсона 95 %, список «Не принимаем за сигнал», экономику лимиток и дисциплину процесса.</p>
+          <div class="chart-toolbar"><button id="btn-weekly-md-download" type="button" class="btn">Скачать недельный отчёт .md</button></div>
+          <details>
+            <summary>Просмотр полного текста недельного отчёта</summary>
+            <pre id="weekly-report-md" class="report-pre">Отчёт появится после загрузки журнала решений.</pre>
+          </details>
+        </div>
+
+        <div class="two-col-panels">
+          <div class="sub-panel">
+            <div class="subsection-title">Сводный анализ: на основании чего заходим (входные сигналы)</div>
+            <p class="scope-note" id="signals-basis-note">Сводка считается по входным сигналам под текущие фильтры вкладки «Визуальные сигналы».</p>
+            <div id="signals-basis-summary"><p class="empty-state">Нет загруженных данных по основаниям входа.</p></div>
+          </div>
+          <div class="sub-panel">
+            <div class="subsection-title">Результат сделок по основаниям входа (счёт и фильтры реестра)</div>
+            <div id="trades-basis-summary"><p class="empty-state">Сводка по основаниям появится после загрузки реестра сделок по счёту.</p></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="daily-report-panel" class="panel inner-panel" aria-labelledby="daily-report-heading">
+        <div class="panel-header">
+          <div>
+            <div class="panel-kicker">Отчётность за торговый день</div>
+            <h2 id="daily-report-heading" class="panel-title">Ежедневный отчёт по торговому дню</h2>
+          </div>
+          <span class="badge badge-neutral">NAV · касса · TCA · риск · телеметрия</span>
+        </div>
+
+        <div class="filters-row">
+          <label>Счёт (account_id) <input id="daily-account-id" type="text" maxlength="64" autocomplete="off" placeholder="Укажите account_id счёта"></label>
+          <button id="btn-daily-use-account" type="button" class="btn">Взять счёт выше</button>
+          <label>Дата <input id="daily-report-date" type="date"></label>
+          <label>Часовой пояс
+            <select id="daily-report-tz">
+              <option value="Europe/Moscow">Europe/Moscow (МСК)</option>
+              <option value="UTC">UTC</option>
+            </select>
+          </label>
+          <button id="btn-daily-report-load" type="button" class="btn btn-primary">Сформировать отчёт</button>
+          <button id="btn-daily-md-download" type="button" class="btn">Скачать .md</button>
+          <button id="btn-daily-json-download" type="button" class="btn">Скачать .json</button>
+        </div>
+        <p class="scope-note">Сервер генерирует отчёт с теми же полями, что и плановый отчёт на сервере в 18:50 МСК (после закрытия основной сессии). Отсутствующие телеметрические поля показываются как «н/д», а не подменяются нулями.</p>
+        <div id="daily-report-error" class="inline-alert hidden" role="alert"></div>
+
+        <div id="daily-report-kpis" class="cards-grid" aria-label="Ключевые показатели дня">
+          <div class="empty-state cards-empty">Укажите счёт и дату и нажмите «Сформировать отчёт» (или подключитесь с заполненным account_id).</div>
+        </div>
+
+        <details class="sub-panel" id="daily-report-md-details">
+          <summary>Полный текст Markdown-отчёта</summary>
+          <div class="chart-toolbar">
+            <button id="btn-daily-copy-md" type="button" class="btn btn-small">Скопировать Markdown</button>
+            <span id="daily-copy-status" class="muted"></span>
+          </div>
+          <pre id="daily-report-md" class="report-pre">Отчёт ещё не сформирован.</pre>
+        </details>
+      </section>
+    </section>
+
+    <section id="tab-panel-signals" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-signals">
+      <section id="signals-block" class="panel" aria-labelledby="signals-heading">
+        <div class="panel-header">
+          <div>
+            <div class="panel-kicker">Блок визуальных сигналов</div>
+            <h2 id="signals-heading" class="panel-title">Визуальные сигналы</h2>
+          </div>
+          <span id="signals-total-badge" class="badge badge-neutral">total: —</span>
+        </div>
+
+        <div class="filters-row">
+          <label>Тикер <input id="sig-ticker" type="text" maxlength="32" placeholder="SBER"></label>
+          <label>Стратегия <input id="sig-strategy" type="text" maxlength="64" placeholder="strategy_id"></label>
+          <label>Операция
+            <select id="sig-direction">
+              <option value="">Все операции</option>
+              <option value="LONG">Покупка / вход в позицию (LONG)</option>
+              <option value="FLAT">Выход из позиции / продажа (FLAT)</option>
+              <option value="SHORT">Продажа / шорт (SHORT)</option>
+            </select>
+          </label>
+          <label class="checkbox-label"><input id="sig-active-only" type="checkbox"> Только активные</label>
+          <button id="btn-signals-refresh" type="button" class="btn">Фильтр / обновить</button>
+        </div>
+
+        <div id="signals-error" class="inline-alert hidden" role="alert"></div>
+
+        <div class="chart-toolbar">
+          <div class="segmented" role="group" aria-label="Тип ценового ряда">
+            <button id="btn-series-raw" type="button" class="btn btn-seg btn-seg-active" aria-pressed="true">Сырые цены (RAW)</button>
+            <button id="btn-series-tr" type="button" class="btn btn-seg" aria-pressed="false">TOTAL_RETURN</button>
+          </div>
+          <label>Таймфрейм
+            <select id="bars-timeframe">
+              <option value="1m">1m</option>
+              <option value="5m">5m</option>
+              <option value="15m">15m</option>
+              <option value="1h">1h</option>
+              <option value="1d">1d</option>
+            </select>
+          </label>
+          <button id="btn-bars-refresh" type="button" class="btn">Обновить график</button>
+        </div>
+
+        <div class="chart-meta-line">
+          <strong id="chart-instrument-label">Инструмент графика: не выбран</strong>
+          <span id="chart-series-label" class="series-tag">Ряд свечей: Сырые цены (RAW)</span>
+        </div>
+        <div class="legend" aria-label="Легенда графика">
+          <span><span class="lg-swatch lg-up"></span>рост (полая)</span>
+          <span><span class="lg-swatch lg-down"></span>падение (залитая)</span>
+          <span><span class="lg-line lg-sma20"></span>SMA20 TR</span>
+          <span><span class="lg-line lg-sma50"></span>SMA50 TR</span>
+          <span><span class="lg-tri"></span>маркер L / F / S — направление</span>
+          <span class="muted">· исходные цены fills и уровни сигнала — на сыром ряде · ATR(14) в тексте</span>
+        </div>
+        <div id="chart-note" class="chart-note muted">Выберите сигнал в таблице ниже — график загрузится по его instrument_uid.</div>
+        <div class="chart-wrap">
+          <svg id="signal-chart" viewBox="0 0 860 350" role="img" aria-label="Свечной график выбранного инструмента с сигналами и индикаторами"></svg>
+        </div>
+
+        <div class="detail-box" id="signal-detail">
+          <p class="empty-state">Сигнал не выбран. Нажмите «Открыть» в строке сигнала ниже.</p>
+        </div>
+
+        <div class="subsection-title">Реестр сигналов (серверная страница, один ряд на signal_id)</div>
+        <div class="table-wrap">
+          <table class="data-table" id="signals-table">
+            <thead>
+              <tr>
+                <th>Выбор</th>
+                <th>Операция / тикер / основание</th>
+                <th>Сгенерирован (МСК) / TTL</th>
+                <th>Цены сигнала</th>
+                <th>Стадия / статус</th>
+                <th>Реальный PnL vs контрфакт.</th>
+              </tr>
+            </thead>
+            <tbody id="signals-tbody">
+              <tr><td colspan="6" class="empty-cell">Таблица ещё не загружена — введите токен и подключитесь.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <button id="btn-sig-prev" type="button" class="btn">← Назад</button>
+          <span id="signals-page-info" class="pager-info">offset 0</span>
+          <button id="btn-sig-next" type="button" class="btn">Вперёд →</button>
+        </div>
+      </section>
+    </section>
+
+    <section id="tab-panel-trades" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-trades">
+      <section id="trades-block" class="panel" aria-labelledby="trades-heading">
+        <div class="panel-header">
+          <div>
+            <div class="panel-kicker">Блок реестра и аудита исполнений</div>
+            <h2 id="trades-heading" class="panel-title">Реестр с аналитикой сделок</h2>
+          </div>
+          <span id="trades-total-badge" class="badge badge-neutral">total: —</span>
+        </div>
+
+        <div id="linked-signal-chip" class="chip-bar hidden">
+          <span id="linked-signal-text"></span>
+          <button id="btn-clear-linked" type="button" class="btn btn-small">Показать все сделки счёта</button>
+        </div>
+
+        <div id="trades-error" class="inline-alert hidden" role="alert"></div>
+
+        <div id="trades-summary-cards" class="cards-grid" aria-label="Сводная аналитика сделок">
+          <div class="empty-state cards-empty">Сводка появится после подключения и выбора счёта (account_id).</div>
+        </div>
+        <p class="scope-note" id="summary-scope-note">Чистый PnL логических сделок считается сервером после комиссий fills и до налогов/дивидендов (поле net_pnl_scope); нереализованный результат показан отдельно и только как оценка.</p>
+
+        <div class="sub-panel portfolio-panel">
+          <div class="subsection-title">Портфель, касса и критерий живого paper</div>
+          <div id="portfolio-box" class="portfolio-box">
+            <p class="empty-state">Укажите account_id и нажмите «Применить счёт», чтобы загрузить портфель и критерий paper.</p>
+          </div>
+        </div>
+
+        <div class="filters-row">
+          <label>Тикер <input id="trade-ticker" type="text" maxlength="32" placeholder="Все"></label>
+          <label>Статус
+            <select id="trade-status">
+              <option value="">Все (закрытые + открытые)</option>
+              <option value="CLOSED">Только закрытые (CLOSED)</option>
+              <option value="OPEN">Только открытые (OPEN)</option>
+            </select>
+          </label>
+          <label>Сортировка
+            <select id="trade-sort">
+              <option value="opened_at">По открытию (desc)</option>
+              <option value="closed_at">По закрытию (desc)</option>
+            </select>
+          </label>
+          <button id="btn-trades-refresh" type="button" class="btn">Обновить реестр</button>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table" id="trades-table">
+            <thead>
+              <tr>
+                <th>Сделка / тикер</th>
+                <th>Статус / объём</th>
+                <th>Время (МСК)</th>
+                <th>VWAP вх. / вых.</th>
+                <th>Комиссии</th>
+                <th>Реализ. PnL ₽</th>
+                <th>Нереализ. (оценка)</th>
+                <th>Сигналы</th>
+              </tr>
+            </thead>
+            <tbody id="trades-tbody">
+              <tr><td colspan="8" class="empty-cell">Укажите account_id и подключитесь с действительным токеном.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <button id="btn-trades-prev" type="button" class="btn">← Назад</button>
+          <span id="trades-page-info" class="pager-info">offset 0</span>
+          <button id="btn-trades-next" type="button" class="btn">Вперёд →</button>
+        </div>
+
+        <div class="detail-box" id="trade-detail">
+          <p class="empty-state">Логическая сделка не выбрана. Нажмите кнопку цикла в таблице выше, чтобы увидеть индивидуальные fills, проводки и сверку с леджером.</p>
+        </div>
+      </section>
     </section>
   </main>
 
   <footer class="footer-note">
-    <span>Все денежные значения сериализуются сервером строками Decimal; время в таблицах — Europe/Moscow, исходный UTC доступен в подсказке (наведение) и в карточках деталей.</span>
+    <span>Вкладки группируют один и тот же read-only контур: «Мои сценарии» (Decision Track с R-множителем и зонами на графике), «Отчёт дня и основания» (сводки и ежедневный отчёт), «Визуальные сигналы» и «Реестр сделок» (FIFO и сверка проводок). Денежные значения и точные цены передаются сервером строками Decimal (на экране округление только для чтения — точное значение в подсказке и в «Технических деталях»); время на экране — Europe/Moscow.</span>
   </footer>
 </body>
 </html>

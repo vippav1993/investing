@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -35,6 +35,12 @@ from moex_agent.analytics.paper_config import (
     PaperAcceptanceConfig,
     default_paper_acceptance_path,
     load_paper_acceptance,
+)
+from moex_agent.analytics.rationale import (
+    build_signal_rationale_fields,
+    no_signal_trade_rationale,
+    summarize_signal_basis,
+    summarize_trade_basis,
 )
 from moex_agent.analytics.serialization import api_dict, to_utc
 from moex_agent.analytics.tca import TcaFillInput, TcaPriorBar, TcaSummary, compute_tca
@@ -472,7 +478,36 @@ class PostgresAnalyticsService:
                     .mappings()
                     .all()
                 )
+                filter_params = {k: v for k, v in params.items() if k not in ("limit", "offset")}
+                entry_where = (
+                    where_sql + " AND q.direction <> 'FLAT'"
+                    if where_sql
+                    else " WHERE q.direction <> 'FLAT'"
+                )
+                entry_total = int(
+                    conn.execute(
+                        text(
+                            f"SELECT count(*) FROM ({_SIGNALS_BASE_SQL}) q{entry_where}"  # noqa: S608
+                        ),
+                        filter_params,
+                    ).scalar_one()
+                )
+                basis_rows_raw = (
+                    conn.execute(
+                        text(
+                            f"SELECT q.direction, q.source, q.strategy_id, q.invalidation_note,"  # noqa: S608
+                            " q.invalidation_price, q.horizon_seconds, q.risk_approved, q.was_executed"
+                            f" FROM ({_SIGNALS_BASE_SQL}) q{entry_where}"
+                            " LIMIT 5001"
+                        ),
+                        filter_params,
+                    )
+                    .mappings()
+                    .all()
+                )
 
+        basis_truncated = len(basis_rows_raw) > 5000
+        basis_rows = [dict(r) for r in basis_rows_raw[:5000]]
         items: list[dict[str, Any]] = []
         for raw in page_rows:
             row: dict[str, Any] = dict(raw)
@@ -480,6 +515,7 @@ class PostgresAnalyticsService:
             row["funnel_stage"] = _funnel_stage(row)
             row["is_active"] = valid_until > as_of
             row["outcome_available"] = row["outcome_id"] is not None
+            row["rationale"] = build_signal_rationale_fields(row)
             items.append(row)
 
         return api_dict(
@@ -491,6 +527,11 @@ class PostgresAnalyticsService:
                 "limit": limit,
                 "offset": offset,
                 "has_more": offset + len(items) < total,
+                "entry_basis_summary": summarize_signal_basis(
+                    basis_rows,
+                    total=entry_total,
+                    truncated=basis_truncated,
+                ),
             }
         )
 
@@ -572,6 +613,7 @@ class PostgresAnalyticsService:
                 "as_of": as_of,
                 "is_active": to_utc(signal_dict["valid_until"]) > as_of,
                 "signal": signal_dict,
+                "signal_rationale": build_signal_rationale_fields(signal_dict),
                 "risk_decisions": decisions,
                 "order_intents": intents,
                 "orders": orders,
@@ -677,6 +719,55 @@ class PostgresAnalyticsService:
             for r in rows
         }
 
+    @staticmethod
+    def _fetch_signals_map(
+        conn: Connection, signal_ids: Sequence[UUID]
+    ) -> dict[str, dict[str, Any]]:
+        unique_ids = list(dict.fromkeys(signal_ids))
+        out: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(unique_ids), 5000):
+            chunk = unique_ids[start : start + 5000]
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT signal_id, strategy_id, source, direction, invalidation_note,"
+                        " invalidation_price, horizon_seconds FROM signals"
+                        " WHERE signal_id IN :sids"
+                    ).bindparams(bindparam("sids", expanding=True)),
+                    {"sids": chunk},
+                )
+                .mappings()
+                .all()
+            )
+            for r in rows:
+                out[str(r["signal_id"])] = dict(r)
+        return out
+
+    @staticmethod
+    def _trade_entry_rationale(
+        trade: LogicalTrade, signals_map: Mapping[str, dict[str, Any]]
+    ) -> dict[str, Any]:
+        for sid in trade.signal_ids:
+            sig = signals_map.get(str(sid))
+            if sig is not None:
+                info = build_signal_rationale_fields(sig)
+                return {
+                    "action_ru": "ПОКУПКА (вход в длинную позицию)",
+                    "exit_action_ru": (
+                        "ПРОДАЖА (закрытие позиции)"
+                        if trade.status == "CLOSED"
+                        else "ПРОДАЖА (при закрытии позиции)"
+                    ),
+                    "basis_tag": info["basis_tag"],
+                    "basis_label": info["basis_label"],
+                    "text_ru": info["text_ru"],
+                    "strategy_id": info["strategy_id"],
+                    "source": info["source"],
+                    "signal_id": str(sid),
+                    "stop_price": sig.get("invalidation_price"),
+                }
+        return no_signal_trade_rationale()
+
     def _list_trades_sync(
         self,
         *,
@@ -696,6 +787,8 @@ class PostgresAnalyticsService:
             with conn.begin():
                 as_of = self._read_snapshot(conn)
                 trades = self._load_account_cycles(conn, account_id, as_of)
+                all_sids = [sid for t in trades for sid in t.signal_ids]
+                signals_map = self._fetch_signals_map(conn, all_sids) if all_sids else {}
 
         filtered = [
             t
@@ -717,18 +810,37 @@ class PostgresAnalyticsService:
                 reverse=True,
             )
 
-        summary = summarize_trades(filtered)
-        page = filtered[offset : offset + limit]
+        summary_dict = summarize_trades(filtered).model_dump(mode="python")
+        basis_inputs: list[dict[str, Any]] = []
+        for t in filtered:
+            er = self._trade_entry_rationale(t, signals_map)
+            basis_inputs.append(
+                {
+                    "basis_tag": er["basis_tag"],
+                    "basis_label": er["basis_label"],
+                    "status": t.status,
+                    "net_pnl_rub": t.net_pnl_rub,
+                    "return_bps": t.return_bps,
+                }
+            )
+        summary_dict["entry_basis_summary"] = summarize_trade_basis(basis_inputs)
+
+        page_items: list[dict[str, Any]] = []
+        for t in filtered[offset : offset + limit]:
+            d = t.model_dump(mode="python")
+            d["entry_rationale"] = self._trade_entry_rationale(t, signals_map)
+            page_items.append(d)
+        page_len = len(page_items)
         return api_dict(
             {
                 "as_of": as_of,
                 "trading_env": self.trading_env,
-                "summary": summary,
-                "items": page,
+                "summary": summary_dict,
+                "items": page_items,
                 "total": len(filtered),
                 "limit": limit,
                 "offset": offset,
-                "has_more": offset + len(page) < len(filtered),
+                "has_more": offset + page_len < len(filtered),
             }
         )
 
@@ -743,6 +855,9 @@ class PostgresAnalyticsService:
                 trade = next((t for t in trades if t.cycle_id == cycle_id), None)
                 if trade is None:
                     return None
+                detail_signals_map = (
+                    self._fetch_signals_map(conn, trade.signal_ids) if trade.signal_ids else {}
+                )
 
                 fill_ids = trade.fill_ids
                 fills = (
@@ -806,6 +921,7 @@ class PostgresAnalyticsService:
                 "as_of": as_of,
                 "trading_env": self.trading_env,
                 "trade": trade,
+                "entry_rationale": self._trade_entry_rationale(trade, detail_signals_map),
                 "fills": [dict(r) for r in fills],
                 "position_postings": [dict(r) for r in pl_rows],
                 "cash_postings": [dict(r) for r in cash_rows],

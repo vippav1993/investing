@@ -429,6 +429,65 @@ def _fmt(value: Any, suffix: str = "") -> str:
     return f"{text_value}{suffix}"
 
 
+def _window_still_open_note(report: Mapping[str, Any]) -> str:
+    win = _as_map(report.get("day_window_utc"))
+    gen_raw = report.get("generated_at")
+    start_raw = win.get("start")
+    end_raw = win.get("end")
+    if not (gen_raw and start_raw and end_raw):
+        return ""
+    try:
+        gen = datetime.fromisoformat(str(gen_raw).replace("Z", "+00:00"))
+        ws = datetime.fromisoformat(str(start_raw).replace("Z", "+00:00"))
+        we = datetime.fromisoformat(str(end_raw).replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if gen >= we or gen < ws:
+        return ""
+    return (
+        "Окно суток ещё не закрыто по полуночи: сводка включает все проводки дня, которые уже прошли на момент отправки "
+        "(основная сессия завершена); сделки вечерней сессии или поздние проводки до 24:00 МСК могут дополнить итог."
+    )
+
+
+def build_telegram_digest_ru(report: Mapping[str, Any]) -> str:
+    """Plain-text Telegram digest of the daily report (no parse_mode, no buttons, no pipes)."""
+    nav_and_p = _as_map(report.get("nav_and_portfolio"))
+    nav = _as_map(nav_and_p.get("nav"))
+    pos = _as_map(nav_and_p.get("positions"))
+    cash = _as_map(report.get("day_cash_flows_rub"))
+    exe = _as_map(report.get("day_execution"))
+    risk = _as_map(report.get("risk"))
+    ks = _as_map(report.get("kill_switch_now"))
+    tca = _as_map(nav.get("tca"))
+
+    lines = [
+        f"ЕЖЕДНЕВНЫЙ PAPER-ОТЧЁТ ЗА {_fmt(report.get('report_date'))} (часовой пояс {_fmt(report.get('timezone'))})",
+        f"Счёт: {_fmt(report.get('account_id'))}",
+    ]
+    partial_note = _window_still_open_note(report)
+    if partial_note:
+        lines.append(partial_note)
+    lines.extend(
+        [
+            "",
+            f"• NAV на срезе: {_fmt(nav.get('nav_rub'))} ₽ (полон: {_fmt(nav.get('nav_complete'))})",
+            f"• Открыто позиций / закрыто циклов всего: {_fmt(pos.get('open_positions_count'))} / {_fmt(pos.get('closed_cycles_observed_count'))}",
+            f"• Изменение кассы за день: {_fmt(cash.get('net_cash_change_all_entries_rub'))} ₽ (внешний ввод-вывод отдельно: {_fmt(cash.get('external_net_flow_rub'))} ₽)",
+            f"• Комиссии брокера за день: {_fmt(cash.get('commission_paid_positive_rub'))} ₽ · оборот: {_fmt(cash.get('turnover_principal_abs_rub'))} ₽",
+            f"• Исполнений (fills) за день: {_fmt(exe.get('fills_count'))} · ордеров создано: {_fmt(exe.get('orders_created_in_day'))}",
+            f"• TCA среднее отклонение: {_fmt(tca.get('mean_abs_deviation_bps'))} б.п. (в пределах порога: {_fmt(tca.get('tca_within_threshold'))})",
+            f"• Остановка новых входов / защиты за сутки: {_fmt(risk.get('risk_halt_minutes'))} мин · событий kill-switch: {_fmt(risk.get('kill_switch_events_in_day_count'))}",
+            f"• Нерешённых инцидентов сверки сейчас: {_fmt(risk.get('reconcile_unresolved_now_for_account'))}",
+            f"• Неавторизованных ордеров за день: {_fmt(report.get('unauthorized_orders_total'))} (норма — 0)",
+            f"• Kill-switch сейчас: {_fmt(ks.get('mode'))} ({_fmt(ks.get('trigger_code'))})",
+            "",
+            "Полный отчёт сохранён на сервере в JSON и Markdown и доступен на странице /dashboard в разделе «Ежедневный отчёт по торговому дню» (с кнопками скачивания).",
+        ]
+    )
+    return "\n".join(lines)[:3800]
+
+
 def render_daily_report_markdown(report: Mapping[str, Any]) -> str:
     nav_and_p = _as_map(report.get("nav_and_portfolio"))
     nav = _as_map(nav_and_p.get("nav"))

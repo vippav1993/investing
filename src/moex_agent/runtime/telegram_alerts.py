@@ -84,6 +84,48 @@ class TelegramRiskAlertStats:
     last_error_type: str | None = None
 
 
+_KS_MODE_RU: dict[str, str] = {
+    "NORMAL": "НОРМАЛЬНЫЙ РЕЖИМ — торговля по установленным риск-лимитам разрешена",
+    "HALT_NEW": "СТОП НОВЫХ ВХОДОВ — открывать новые позиции запрещено, уже открытые позиции сохраняются",
+    "CANCEL_ONLY": "ТОЛЬКО ОТМЕНА ОРДЕРОВ — новые заявки запрещены, система снимает активные заявки",
+    "REDUCE_ONLY": "ТОЛЬКО СОКРАЩЕНИЕ ПОЗИЦИЙ — разрешены только заявки, уменьшающие открытую позицию",
+}
+
+_KS_REASON_RU: dict[str, str] = {
+    "RECONCILE_INCIDENT": "обнаружено расхождение учёта позиций или денег с брокером при сверке",
+    "MANUAL": "защитный режим включён вручную оператором",
+    "OPERATOR": "защитный режим включён вручную оператором",
+    "DRAWDOWN": "просадка портфеля достигла защитного порога",
+    "DAILY_LOSS": "дневной убыток достиг защитного порога",
+    "DATA_STALE": "рыночные данные устарели — защита от торговли по неактуальным ценам",
+    "ORDER_REJECT": "биржа/брокер отклонили заявку — включена защита",
+    "SUBMISSION_UNKNOWN": "исход отправленной заявки неизвестен — защита от двойного ордера",
+    "STARTUP": "первичная инициализация/перезапуск торгового контура",
+}
+
+_TRIGGER_CLASS_RU: dict[str, str] = {
+    "TECHNICAL": "техническая защита (сбой связи, данные, сверка или ордерный путь)",
+    "LOSS_OR_DD": "риск убытка или просадки портфеля",
+    "HUMAN": "осознанное решение человека-оператора",
+    "NONE": "системная инициатива без аварийного триггера",
+}
+
+_INCIDENT_KIND_RU: dict[str, str] = {
+    "POSITION_MISMATCH": "количество бумаг в нашем учёте не совпадает с позицией у брокера",
+    "CASH_MISMATCH": "остаток денег (кассы) в нашем учёте не совпадает с брокером",
+    "ORDER_MISMATCH": "статус или наличие заявки в нашем учёте не совпадает с брокером",
+    "EXTERNAL_TRADE": "на счёте прошла сделка вне нашего торгового контура (ручная или чужая заявка)",
+    "MISSING_FILL": "у брокера есть сделка исполнения, которой нет в нашем учёте",
+    "SETTLEMENT_MISMATCH": "расхождение дат и сумм расчётов T+1 (поставка бумаг/денег)",
+}
+
+_SEVERITY_RU: dict[str, str] = {
+    "CRITICAL": "КРИТИЧЕСКАЯ — требуется внимание до продолжения торговли",
+    "WARN": "ПРЕДУПРЕЖДЕНИЕ — расхождение под наблюдением",
+    "INFO": "ИНФОРМАЦИОННОЕ сообщение сверки",
+}
+
+
 def format_risk_alert_message(payload: Mapping[str, Any], *, outbox_id: int) -> str:
     kind = str(payload.get("kind") or "")
     tag = f"\nID уведомления: {outbox_id}"
@@ -93,12 +135,18 @@ def format_risk_alert_message(payload: Mapping[str, Any], *, outbox_id: int) -> 
         reason = str(payload.get("reason_code") or "?")
         tclass = str(payload.get("trigger_class") or "?")
         at = str(payload.get("triggered_at") or "?")
+        mode_ru = _KS_MODE_RU.get(mode, f"режим {mode} — новые входы ограничены или запрещены")
+        reason_ru = _KS_REASON_RU.get(reason, "изменение риск-режима защиты")
+        tclass_ru = _TRIGGER_CLASS_RU.get(tclass, tclass)
         return (
-            f"[KILL-SWITCH] Изменён режим защиты: {prev_mode} → {mode}\n"
-            f"Причина: {reason} (класс {tclass})\n"
+            "[ЗАЩИТА СЧЁТА · KILL-SWITCH] Изменён режим защиты торговли\n"
+            f"Что включилось: {mode_ru}\n"
+            f"Причина простыми словами: {reason_ru}.\n"
+            f"Тип причины: {tclass_ru}.\n"
             f"Время (UTC): {at}\n"
-            "При режиме отличном от NORMAL новые входы ограничены или запрещены. "
-            "Самостоятельная разблокировка без сверки не выполняется."
+            "Что делать: проверить причину и сверку в /dashboard. Самостоятельная разблокировка "
+            "в NORMAL без чистой сверки с брокером не выполняется.\n"
+            f"Коды для диагностики: {prev_mode} → {mode} · reason={reason} · class={tclass}"
             f"{tag}"
         )
     if kind == "RECONCILE_INCIDENT":
@@ -107,33 +155,59 @@ def format_risk_alert_message(payload: Mapping[str, Any], *, outbox_id: int) -> 
         acc = str(payload.get("account_id") or "?")
         at = str(payload.get("detected_at") or "?")
         iid = str(payload.get("incident_id") or "?")
+        ikind_ru = _INCIDENT_KIND_RU.get(ikind, f"расхождение типа {ikind}")
+        sev_ru = _SEVERITY_RU.get(sev, sev)
         return (
-            f"[СВЕРКА С БРОКЕРОМ] Расхождение учёта ({sev})\n"
-            f"Тип расхождения: {ikind}\n"
-            f"Счёт: {acc}\n"
+            "[СВЕРКА С БРОКЕРОМ] Наш учёт разошёлся с брокером\n"
+            f"Суть проблемы: {ikind_ru}.\n"
+            f"Серьёзность: {sev_ru}\n"
+            f"Торговый счёт: {acc}\n"
             f"Обнаружено (UTC): {at}\n"
-            f"Инцидент: {iid}\n"
-            "Молчаливая перезапись учёта брокером не выполнялась. Проверьте /dashboard и сверку."
+            "Что делает система: данные брокера молча НЕ перезаписываются поверх нашего учёта; "
+            "риск-ядро ограничивает новые сделки до урегулирования расхождения. Статус инцидента "
+            "можно посмотреть в /dashboard.\n"
+            f"Коды для диагностики: {ikind} · {sev} · инцидент {iid}"
             f"{tag}"
         )
     if kind == "SUBMISSION_UNKNOWN":
         acc = str(payload.get("account_id") or "?")
         ou = str(payload.get("order_uuid") or "?")
         ex = payload.get("exchange_order_id")
-        ex_txt = str(ex) if ex else "пока неизвестен"
+        ex_txt = str(ex) if ex else "пока неизвестен (биржа ещё не присвоила или номер потерян)"
         at = str(payload.get("occurred_at") or "?")
         rsn = str(payload.get("reason_code") or "?")
-        return (
-            "[ОРДЕР: ИСХОД НЕИЗВЕСТЕН] Заявка перешла в SUBMISSION_UNKNOWN\n"
-            f"Счёт: {acc}\n"
-            f"Биржевой ID: {ex_txt}\n"
-            f"Время (UTC): {at}\n"
-            f"Код причины: {rsn}\n"
-            f"Order UUID: {ou}\n"
-            "Повторная отправка той же заявки ЗАПРЕЩЕНА. Нужна проверка факта заявки у брокера "
-            "через GetOrderState/восстановление при перезапуске."
-            f"{tag}"
+        side = str(payload.get("side") or "")
+        op_ru = "ПОКУПКА" if side == "BUY" else ("ПРОДАЖА" if side == "SELL" else "")
+        ticker = str(payload.get("ticker") or "").strip()
+        class_code = str(payload.get("class_code") or "").strip()
+        qty = payload.get("qty_lots")
+        inst_line: str | None = None
+        if op_ru or ticker:
+            parts = [p for p in (op_ru, ticker) if p]
+            inst_line = "Инструмент и операция: " + " ".join(parts)
+            if class_code:
+                inst_line += f" ({class_code})"
+            if qty is not None:
+                inst_line += f", объём {qty} лот(ов)"
+        lines = [
+            "[ЗАЯВКА: СУДЬБА НЕИЗВЕСТНА] Брокер не подтвердил приём или исполнение ордера",
+        ]
+        if inst_line is not None:
+            lines.append(inst_line)
+        lines.extend(
+            [
+                f"Торговый счёт: {acc}",
+                f"Биржевой ID: {ex_txt}",
+                f"Время (UTC): {at}",
+                "Что случилось: заявка ушла в брокер, но ответ потерялся (таймаут или обрыв связи) — "
+                "заявка могла быть принята биржей, а могла и не дойти.",
+                "Что делает система: автоматическая повторная отправка той же заявки ЗАПРЕЩЕНА "
+                "(защита от двойной покупки/продажи). Сначала система проверяет факт заявки у брокера "
+                "через GetOrderState и сверку при перезапуске.",
+                f"Диагностика: статус SUBMISSION_UNKNOWN · код причины {rsn} · Order UUID {ou}",
+            ]
         )
+        return "\n".join(lines) + tag
     return f"[УВЕДОМЛЕНИЕ СИСТЕМЫ] Событие {kind or 'UNKNOWN'}{tag}"
 
 
@@ -258,10 +332,13 @@ class TelegramRiskAlertLoop:
             su_rows = (
                 conn.execute(
                     text(
-                        "SELECT order_event_id, order_uuid, account_id, exchange_order_id,"
-                        " reason_code, recv_ts FROM order_events"
-                        " WHERE to_status = 'SUBMISSION_UNKNOWN' AND recv_ts >= :since"
-                        " ORDER BY ingest_seq ASC LIMIT :lim"
+                        "SELECT oe.order_event_id, oe.order_uuid, oe.account_id, oe.exchange_order_id,"
+                        " oe.reason_code, oe.recv_ts, o.side, o.qty_lots, i.ticker, i.class_code"
+                        " FROM order_events oe"
+                        " JOIN orders o ON o.order_uuid = oe.order_uuid"
+                        " LEFT JOIN instruments i ON i.instrument_uid = o.instrument_uid"
+                        " WHERE oe.to_status = 'SUBMISSION_UNKNOWN' AND oe.recv_ts >= :since"
+                        " ORDER BY oe.ingest_seq ASC LIMIT :lim"
                     ),
                     {"since": since, "lim": lim},
                 )
@@ -286,6 +363,10 @@ class TelegramRiskAlertLoop:
                         else None,
                         "reason_code": str(r["reason_code"] or ""),
                         "occurred_at": ensure_utc(r["recv_ts"]).isoformat(),
+                        "side": str(r["side"]) if r["side"] is not None else None,
+                        "qty_lots": int(r["qty_lots"]) if r["qty_lots"] is not None else None,
+                        "ticker": str(r["ticker"]) if r["ticker"] is not None else None,
+                        "class_code": str(r["class_code"]) if r["class_code"] is not None else None,
                     },
                 ):
                     inserted += 1

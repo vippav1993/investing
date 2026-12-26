@@ -481,6 +481,11 @@ async def run_drill(
                 qty_lots=args.qty_lots,
                 limit_price=limit_price,
                 position_effect=PositionEffect.OPEN,
+                class_code=signal.class_code,
+                rationale_ru=signal.invalidation_note,
+                stop_price=signal.invalidation_price,
+                ref_price=signal.ref_price,
+                horizon_seconds=signal.horizon_seconds,
             )
             issued = await tg_service.issue_and_send(
                 card=card,

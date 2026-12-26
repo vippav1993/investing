@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import re
 import secrets
 from collections.abc import AsyncIterator, Coroutine, Mapping
 from contextlib import asynccontextmanager
+from datetime import date as date_type
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, TypeVar
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import structlog
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
@@ -15,6 +19,12 @@ from pydantic import ValidationError
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
+from moex_agent.analytics.daily_report import (
+    build_daily_paper_report,
+    render_daily_report_markdown,
+)
+from moex_agent.analytics.scenarios import build_scenarios_analytics
+from moex_agent.analytics.serialization import api_dict
 from moex_agent.analytics.service import (
     DirectionFilter,
     PostgresAnalyticsService,
@@ -278,6 +288,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         account_id: Annotated[str, Query(min_length=1, max_length=64)],
     ) -> dict[str, Any]:
         return await _run_analytics(analytics_service.get_portfolio(account_id=account_id))
+
+    @app.get("/internal/v1/analytics/daily-report", dependencies=[Depends(require_api_token)])
+    async def get_daily_paper_report_analytics(
+        account_id: Annotated[str, Query(min_length=1, max_length=64)],
+        report_date: Annotated[date_type | None, Query(alias="date")] = None,
+        timezone_name: Annotated[
+            str, Query(alias="timezone", min_length=1, max_length=64)
+        ] = "Europe/Moscow",
+    ) -> dict[str, Any]:
+        if not account_id.strip():
+            raise HTTPException(status_code=422, detail={"code": "account_id_blank"})
+        try:
+            tz = ZoneInfo(timezone_name)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail={"code": "invalid_timezone"}) from exc
+        resolved_date = report_date if report_date is not None else datetime.now(tz).date()
+        slug = re.sub(r"[^A-Za-z0-9_.-]", "_", account_id)[:80] or "account"
+        date_iso = resolved_date.isoformat()
+
+        async def _build_report() -> dict[str, Any]:
+            rep = await build_daily_paper_report(
+                analytics_service,
+                account_id=account_id,
+                report_date=resolved_date,
+                timezone_name=timezone_name,
+            )
+            return api_dict(
+                {
+                    "report": rep,
+                    "markdown": render_daily_report_markdown(rep),
+                    "markdown_filename": f"daily_report_{slug}_{date_iso}.md",
+                    "json_filename": f"daily_report_{slug}_{date_iso}.json",
+                }
+            )
+
+        return await _run_analytics(_build_report())
+
+    @app.get("/internal/v1/analytics/scenarios", dependencies=[Depends(require_api_token)])
+    async def get_scenarios_analytics(
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    ) -> dict[str, Any]:
+        return await _run_analytics(build_scenarios_analytics(analytics_service, limit=limit))
 
     # Static UI shell only: contains no data, tokens or secrets. Every data request from JS
     # calls the X-API-Key protected endpoints above. Fixed filenames -> no path traversal.

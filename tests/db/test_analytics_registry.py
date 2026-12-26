@@ -474,6 +474,9 @@ def test_signal_registry_chain_and_pagination_on_restricted_role(pg_databases) -
             b0 = p0.json()
             assert b0["total"] == 4 and len(b0["items"]) == 2 and b0["has_more"] is True
             assert b0["as_of"].endswith("+00:00")
+            assert b0["entry_basis_summary"]["signals_total_in_scope"] == 3
+            assert b0["entry_basis_summary"]["signals_in_scope"] == 3
+            assert all("rationale" in x and x["rationale"]["text_ru"] for x in b0["items"])
             p1 = client.get(f"{base_url}?limit=2&offset=2", headers=headers).json()
             assert p1["total"] == 4 and len(p1["items"]) == 2
             assert p1["has_more"] is False
@@ -490,6 +493,8 @@ def test_signal_registry_chain_and_pagination_on_restricted_role(pg_databases) -
             by_dir = client.get(f"{base_url}?direction=FLAT", headers=headers).json()
             assert by_dir["total"] == 1
             assert by_dir["items"][0]["signal_id"] == str(ctx["s_close"].signal_id)
+            assert by_dir["entry_basis_summary"]["signals_total_in_scope"] == 0
+            assert by_dir["entry_basis_summary"]["by_basis"] == []
 
             veto_rows = client.get(f"{base_url}?risk_approved=false", headers=headers).json()
             assert veto_rows["total"] == 1
@@ -518,6 +523,7 @@ def test_signal_registry_chain_and_pagination_on_restricted_role(pg_databases) -
             chain = chain_r.json()
             assert chain["signal"]["signal_id"] == str(ctx["s_long"].signal_id)
             assert chain["is_active"] is True
+            assert chain["signal_rationale"]["action_short_ru"] == "ПОКУПКА"
             assert len(chain["risk_decisions"]) == 1
             assert len(chain["order_intents"]) == 1 and len(chain["orders"]) == 1
             assert chain["orders"][0]["status"] == "FILLED"
@@ -706,6 +712,9 @@ def test_trade_registry_summary_pagination_and_detail_reconcile_on_ledger(
                 str(ctx["s_close"].signal_id),
             }
             assert sber["open_lots"] == 0 and sber["unrealized_pnl_rub"] is None
+            assert sber["entry_rationale"]["signal_id"] == str(ctx["s_long"].signal_id)
+            assert sber["entry_rationale"]["action_ru"].startswith("ПОКУПКА")
+            assert sber["entry_rationale"]["text_ru"]
             assert isinstance(sber["entry_vwap"], str)
             assert sber["closed_at"].endswith("+00:00")
 
@@ -739,6 +748,9 @@ def test_trade_registry_summary_pagination_and_detail_reconcile_on_ledger(
             assert s_all["unrealized_pnl_rub"] is None
             assert s_all["unrealized_missing_mark_count"] == 1
             assert s_all["unrealized_complete"] is False
+            ebs = s_all["entry_basis_summary"]
+            assert sum(x["cycles_total"] for x in ebs["by_entry_basis"]) == 3
+            assert sum(x["closed_count"] for x in ebs["by_entry_basis"]) == 1
 
             pages = []
             for offset in range(3):
@@ -770,6 +782,10 @@ def test_trade_registry_summary_pagination_and_detail_reconcile_on_ledger(
             assert open_only["total"] == 2
             assert open_only["summary"]["closed_count"] == 0
             assert open_only["summary"]["profit_factor_note"] == "NO_CLOSED_TRADES"
+            assert all(
+                x["win_rate_pct"] is None
+                for x in open_only["summary"]["entry_basis_summary"]["by_entry_basis"]
+            )
 
             by_sig_a = client.get(
                 f"/internal/v1/analytics/trades?account_id={account_id}&signal_id={ctx['s_long'].signal_id}",
@@ -785,6 +801,9 @@ def test_trade_registry_summary_pagination_and_detail_reconcile_on_ledger(
                 == by_sig_b["items"][0]["cycle_id"]
                 == sber["cycle_id"]
             )
+            assert by_sig_b["items"][0]["entry_rationale"]["signal_id"] == str(
+                ctx["s_long"].signal_id
+            )
 
             by_sort = client.get(
                 f"/internal/v1/analytics/trades?account_id={account_id}&sort=closed_at",
@@ -799,6 +818,7 @@ def test_trade_registry_summary_pagination_and_detail_reconcile_on_ledger(
             assert other_acc["total"] == 0 and other_acc["items"] == []
             assert other_acc["summary"]["closed_count"] == 0
             assert other_acc["summary"]["profit_factor_note"] == "NO_CLOSED_TRADES"
+            assert other_acc["summary"]["entry_basis_summary"]["by_entry_basis"] == []
 
             det_sber = client.get(
                 f"/internal/v1/analytics/trades/{sber['cycle_id']}?account_id={account_id}",

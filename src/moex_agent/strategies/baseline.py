@@ -152,11 +152,20 @@ class BaselineStrategy:
             if held_long_enough or trend_exit or stop_exit:
                 reasons: list[str] = []
                 if held_long_enough:
-                    reasons.append("HORIZON")
+                    reasons.append(
+                        f"достигнут горизонт удержания ({position.bars_held} бар(ов) >= "
+                        f"{p.horizon_trading_days} торг. дн.)"
+                    )
                 if trend_exit:
-                    reasons.append("TREND_EXIT")
-                if stop_exit:
-                    reasons.append("STOP_INVALIDATION")
+                    reasons.append(
+                        f"скорректированная цена {tr_close:.4f} ниже средней SMA({p.exit_sma_window}) "
+                        f"{current_exit_average:.4f} — сломан краткосрочный тренд"
+                    )
+                if stop_exit and position.stop_price is not None:
+                    reasons.append(
+                        f"пробит защитный стоп (закрытие {raw_close:.4f} ₽ <= стоп "
+                        f"{position.stop_price:.4f} ₽)"
+                    )
                 return self._build_signal(
                     now=now,
                     instrument_uid=instrument_uid,
@@ -168,7 +177,7 @@ class BaselineStrategy:
                     risk_budget_rub=risk_budget_rub,
                     code_version=code_version,
                     trigger_key=f"{last.end_ts.isoformat()}:exit:{last.ingest_seq}",
-                    note="Выход baseline: " + ", ".join(reasons),
+                    note="Основание выхода из позиции (продажа): " + "; ".join(reasons) + ".",
                     evidence_refs=evidence_refs,
                     trigger_seq=last.ingest_seq,
                     data_asof=min(now, max(b.recv_ts for b in available)),
@@ -192,8 +201,12 @@ class BaselineStrategy:
             code_version=code_version,
             trigger_key=f"{last.end_ts.isoformat()}:entry:{last.ingest_seq}",
             note=(
-                f"Отскок в восходящем тренде: RSI={current_rsi:.2f}, цена TOTAL_RETURN выше "
-                f"растущей SMA({p.trend_sma_window}); инвалидация {p.atr_stop_mult}*ATR."
+                f"Основание покупки — отскок в восходящем тренде: скорректированная цена "
+                f"{tr_close:.4f} выше растущей SMA({p.trend_sma_window}) ({current_trend:.4f} > "
+                f"{previous_trend:.4f}), откат ниже цены {p.pullback_lookback} бар(а) назад "
+                f"({prior_close:.4f}), RSI({p.rsi_period})={current_rsi:.2f} в зоне "
+                f"{p.rsi_floor}–{p.pullback_rsi_max}. Защитный стоп ≈ {stop_price:.4f} ₽ "
+                f"({p.atr_stop_mult}×ATR({p.atr_period})), горизонт {p.horizon_trading_days} торг. дн."
             ),
             evidence_refs=evidence_refs,
             trigger_seq=last.ingest_seq,

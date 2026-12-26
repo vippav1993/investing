@@ -45,6 +45,8 @@ def test_analytics_routes_are_get_only_and_require_token() -> None:
         "/internal/v1/analytics/market/bars",
         "/internal/v1/analytics/context",
         "/internal/v1/analytics/portfolio",
+        "/internal/v1/analytics/daily-report",
+        "/internal/v1/analytics/scenarios",
     }
     for route in routes.values():
         assert route.methods == {"GET"}
@@ -66,6 +68,8 @@ def test_analytics_routes_are_get_only_and_require_token() -> None:
             "/internal/v1/analytics/market/bars?instrument_uid=uid-a",
             "/internal/v1/analytics/context",
             "/internal/v1/analytics/portfolio?account_id=ACC1",
+            "/internal/v1/analytics/daily-report?account_id=ACC1",
+            "/internal/v1/analytics/scenarios",
         ]
         for url in urls:
             assert client.get(url).status_code == 401
@@ -95,6 +99,11 @@ def test_analytics_db_unavailable_returns_503_without_secret_leak() -> None:
                 "/internal/v1/analytics/portfolio?account_id=ACC1",
                 headers=headers,
             ),
+            client.get(
+                "/internal/v1/analytics/daily-report?account_id=ACC1&date=2026-12-25",
+                headers=headers,
+            ),
+            client.get("/internal/v1/analytics/scenarios", headers=headers),
         ]
         for r in cases:
             assert r.status_code == 503, r.text
@@ -125,6 +134,13 @@ def test_analytics_query_validation_happens_before_database() -> None:
             "/internal/v1/analytics/market/bars?instrument_uid=x&timeframe=abc",
             "/internal/v1/analytics/portfolio",
             "/internal/v1/analytics/portfolio?account_id=",
+            "/internal/v1/analytics/daily-report",
+            "/internal/v1/analytics/daily-report?account_id=",
+            "/internal/v1/analytics/daily-report?account_id=%20%20",
+            "/internal/v1/analytics/daily-report?account_id=ACC1&date=not-a-date",
+            "/internal/v1/analytics/daily-report?account_id=ACC1&timezone=NoSuch/Timezone",
+            "/internal/v1/analytics/scenarios?limit=0",
+            "/internal/v1/analytics/scenarios?limit=201",
         ]
         for url in bad_urls:
             r = client.get(url, headers=headers)
@@ -215,8 +231,13 @@ def test_dashboard_static_routes_csp_and_no_secrets_or_unsafe_dom() -> None:
         js = client.get("/dashboard/dashboard.js").text
         for forbidden in ("innerHTML", "localStorage", "eval(", "insertAdjacentHTML", ".style."):
             assert forbidden not in js
+        for must_text in ("Журнал решений агента", "Ежедневный отчёт по торговому дню"):
+            assert must_text in html
         assert "sessionStorage" in js and '"X-API-Key"' in js
         assert "credentials" in js and '"omit"' in js
+        for new_id in ("limit-economics-box", "btn-weekly-md-download", "weekly-report-md"):
+            assert f'id="{new_id}"' in html
+        assert "weekly_report_markdown" in js and "renderLimitEconomics" in js
 
         for bad_path in ("/dashboard/other.js", "/dashboard/static/main.py"):
             assert client.get(bad_path).status_code == 404
@@ -291,3 +312,124 @@ def test_dashboard_static_files_packaged_in_wheel_config() -> None:
     for fname in ("dashboard.html", "dashboard.css", "dashboard.js"):
         p = root / "src" / "moex_agent" / "api" / "static" / fname
         assert p.is_file() and p.stat().st_size > 1000
+
+
+def test_daily_report_and_scenarios_routes_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import date
+
+    import moex_agent.api.main as api_main
+
+    app = create_app(_cfg())
+    captured: dict[str, Any] = {}
+
+    async def fake_build(
+        service: Any, *, account_id: str, report_date: date, timezone_name: str
+    ) -> dict[str, Any]:
+        captured["account_id"] = account_id
+        captured["report_date"] = report_date
+        captured["timezone_name"] = timezone_name
+        return {
+            "account_id": account_id,
+            "report_date": report_date.isoformat(),
+            "timezone": timezone_name,
+        }
+
+    def fake_md(report: Any) -> str:
+        return f"# Отчёт {report['account_id']} {report['report_date']}"
+
+    async def fake_scen(service: Any, *, limit: int) -> dict[str, Any]:
+        captured["scen_limit"] = limit
+        if limit == 77:
+            raise RegistryDataError("TEST_REASON", "hidden-detail")
+        return {"scorecard": {"decisions_total": limit}, "live_trading_enabled": False}
+
+    monkeypatch.setattr(api_main, "build_daily_paper_report", fake_build)
+    monkeypatch.setattr(api_main, "render_daily_report_markdown", fake_md)
+    monkeypatch.setattr(api_main, "build_scenarios_analytics", fake_scen)
+
+    with TestClient(app) as client:
+        headers = {"X-API-Key": TOKEN}
+        r = client.get(
+            "/internal/v1/analytics/daily-report?account_id=ACC/1&date=2026-12-25&timezone=Europe/Moscow",
+            headers=headers,
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["report"]["report_date"] == "2026-12-25"
+        assert "Отчёт ACC/1 2026-12-25" in body["markdown"]
+        assert body["markdown_filename"] == "daily_report_ACC_1_2026-12-25.md"
+        assert body["json_filename"] == "daily_report_ACC_1_2026-12-25.json"
+        assert captured["account_id"] == "ACC/1"
+        assert captured["timezone_name"] == "Europe/Moscow"
+
+        r_default = client.get(
+            "/internal/v1/analytics/daily-report?account_id=ACC1&timezone=UTC", headers=headers
+        )
+        assert r_default.status_code == 200
+        assert captured["report_date"] == date.today()
+
+        rs = client.get("/internal/v1/analytics/scenarios?limit=25", headers=headers)
+        assert rs.status_code == 200
+        assert rs.json()["scorecard"]["decisions_total"] == 25
+        assert captured["scen_limit"] == 25
+
+        r_err = client.get("/internal/v1/analytics/scenarios?limit=77", headers=headers)
+        assert r_err.status_code == 503
+        assert r_err.json()["detail"] == {
+            "code": "analytics_data_incomplete",
+            "reason_code": "TEST_REASON",
+        }
+        assert "hidden-detail" not in r_err.text
+
+
+def test_dashboard_supports_one_time_fragment_key_and_strips_hash() -> None:
+    app = create_app(_cfg())
+    with TestClient(app) as client:
+        js = client.get("/dashboard/dashboard.js").text
+        assert "window.location.hash" in js
+        assert "window.history.replaceState" in js
+        assert "consumeFragmentKey" in js
+        for forbidden in ("innerHTML", "localStorage", "eval(", "insertAdjacentHTML", ".style."):
+            assert forbidden not in js
+
+
+def test_dashboard_variant_b_terminal_tabs_and_workspace_present() -> None:
+    app = create_app(_cfg())
+    with TestClient(app) as client:
+        html = client.get("/dashboard").text
+        js = client.get("/dashboard/dashboard.js").text
+        for el_id in (
+            "tab-btn-scenarios",
+            "tab-btn-outcomes",
+            "tab-btn-signals",
+            "tab-btn-trades",
+            "tab-panel-scenarios",
+            "tab-panel-outcomes",
+            "tab-panel-signals",
+            "tab-panel-trades",
+            "today-hero-cards",
+            "scenario-cards-list",
+            "scenario-filter-author",
+            "scenario-filter-status",
+            "scenario-filter-ticker",
+            "scenario-tag-chips",
+            "btn-scenario-clear-filters",
+            "btn-scenarios-view-mode",
+            "tag-outcomes-chart",
+            "chk-auto-refresh",
+        ):
+            assert f'id="{el_id}"' in html, el_id
+        assert 'role="tablist"' in html
+        for js_sym in (
+            "function switchTab(",
+            "scenario-chart-host",
+            "sc-target-zone",
+            "sc-stop-zone",
+            "sc-decision-line",
+            "r_multiple",
+            "mean_r_multiple",
+            "startAutoRefreshTimer",
+        ):
+            assert js_sym in js, js_sym

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 from decimal import Decimal
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
@@ -300,7 +300,7 @@ type BusMessage = Annotated[
     Field(discriminator="msg_type"),
 ]
 
-BUS_ADAPTER: TypeAdapter[Any] = TypeAdapter(BusMessage)
+BUS_ADAPTER: TypeAdapter[Any] = TypeAdapter(cast(Any, BusMessage))
 SIGNAL_ADAPTER: TypeAdapter[Signal] = TypeAdapter(Signal)
 
 __all__ = [

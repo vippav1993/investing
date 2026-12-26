@@ -1,0 +1,5 @@
+Repository: https://github.com/googleapis/googleapis
+Commit: a6f4580d494b12461aa1b9190cac8eefe8a3fd22
+File: google/api/field_behavior.proto
+License: Apache-2.0 (see LICENSE)
+Fetched: 2026-12-25

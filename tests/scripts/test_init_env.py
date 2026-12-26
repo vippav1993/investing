@@ -41,3 +41,12 @@ def test_default_build_lines_random_passwords() -> None:
     b = build_env_lines()
     assert a != b
     assert any(line.startswith("POSTGRES_PASSWORD=") for line in a)
+
+
+def test_main_writes_lf_only_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    p = tmp_path / ".env"
+    monkeypatch.setattr("sys.argv", ["init_env.py", "--path", str(p)])
+    main()
+    raw = p.read_bytes()
+    assert b"\r" not in raw
+    assert raw.endswith(b"\n")

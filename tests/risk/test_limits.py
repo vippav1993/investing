@@ -227,3 +227,13 @@ def test_quant_gate_numeric_threshold_weakening_guard() -> None:
     d2["psr_min"] = Decimal("0.97")
     q_tighter = QuantGateThresholds.model_validate(d2)
     assert assert_config_change_permitted(q_old, q_tighter).startswith("system:auto-tightening")
+
+
+def test_run_paper_replay_limits_match_canonical_yaml_version_and_hash() -> None:
+    from scripts.run_paper_replay import load_replay_limits
+
+    canonical = load_risk_limits(LIMITS_YAML)
+    replay_limits = load_replay_limits()
+    assert replay_limits.version == canonical.version
+    assert compute_limits_sha256(replay_limits) == compute_limits_sha256(canonical)
+    assert replay_limits.model_dump(mode="json") == canonical.model_dump(mode="json")

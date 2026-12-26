@@ -39,7 +39,8 @@ COPY pyproject.toml alembic.ini README.md ./
 COPY migrations ./migrations
 COPY config ./config
 COPY third_party ./third_party
-COPY scripts/http_healthcheck.py ./scripts/http_healthcheck.py
+COPY scripts ./scripts
+COPY infra/certs ./infra/certs
 
 USER 10001
 EXPOSE 8000

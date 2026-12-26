@@ -56,6 +56,9 @@ jobs:
       - name: Install dependencies (frozen lockfile)
         run: uv sync --frozen
 
+      - name: Verify generated T-Invest stubs match pinned proto sources
+        run: uv run python scripts/generate_tinvest_proto.py --check
+
       - name: Create .env matching CI service DB credentials
         run: uv run python scripts/init_env.py --path .env --reuse-db-passwords
 

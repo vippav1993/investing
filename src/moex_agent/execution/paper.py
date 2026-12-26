@@ -1,19 +1,21 @@
 """Own paper execution adapter (spec §6).
 
 Hard isolation: this module NEVER imports a broker client, NEVER holds a broker token, and NEVER
-calls broker RPCs. In Phase 0 it implements the order registry and state machine on OrderIntent/FillEvent;
-matching on live quotes is Phase 1 scope (feature flag `paper_quote_matching_enabled=False`).
+calls broker RPCs. It implements the order registry and state machine on OrderIntent/FillEvent and optional
+quote matching shared with backtest (feature flag `paper_quote_matching_enabled=False` by default).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from moex_agent.core.enums import OrderStatus
-from moex_agent.core.messages import FillEvent, OrderEvent, OrderIntent
+from moex_agent.core.messages import FillEvent, OrderEvent, OrderIntent, QuoteEvent
 from moex_agent.core.ports import ExecutionPort
+from moex_agent.execution.matching import MatchingInstrumentContext, match_limit_order
 from moex_agent.oms.state_machine import (
     apply_fill_lots,
     status_for_fill_progression,
@@ -39,13 +41,13 @@ class PaperExecutionAdapter(ExecutionPort):
     """Deterministic order-state paper adapter (isolated from broker clients and tokens)."""
 
     def __init__(self, *, quote_matching_enabled: bool = False) -> None:
-        if quote_matching_enabled:
-            raise ValueError(
-                "Live-quote paper matching is Phase 1 scope (feature flag is OFF in Phase 0)"
-            )
+        self._quote_matching_enabled = quote_matching_enabled
         self._orders_by_key: dict[UUID, _PaperOrder] = {}
         self._order_key_by_uuid: dict[UUID, UUID] = {}
         self._processed_fill_keys: set[tuple[str, str]] = set()
+        self._matching_contexts: dict[str, MatchingInstrumentContext] = {}
+        self._generated_fills: list[FillEvent] = []
+        self._match_sequence = 0
 
     async def submit_order(self, intent: OrderIntent) -> OrderEvent:
         existing = self._orders_by_key.get(intent.idempotency_key)
@@ -99,6 +101,72 @@ class PaperExecutionAdapter(ExecutionPort):
 
     def filled_lots_of(self, order_uuid: UUID) -> int:
         return self._find_by_uuid(order_uuid).filled_lots
+
+    def register_matching_context(self, context: MatchingInstrumentContext) -> None:
+        if not self._quote_matching_enabled:
+            raise ValueError("Paper quote matching is disabled")
+        self._matching_contexts[context.instrument_uid] = context
+
+    @property
+    def fills(self) -> tuple[FillEvent, ...]:
+        return tuple(self._generated_fills)
+
+    async def on_quote(
+        self,
+        quote: QuoteEvent,
+        *,
+        settlement_date: date,
+        occurred_at: datetime | None = None,
+        remaining_window_volume_shares: Decimal = Decimal("0"),
+        max_quote_age_ms: int = 1000,
+        quote_age_ms: int = 0,
+        participation_limit: Decimal = Decimal("0.05"),
+    ) -> list[tuple[FillEvent, OrderEvent]]:
+        if not self._quote_matching_enabled:
+            raise ValueError("Paper quote matching is disabled")
+        context = self._matching_contexts.get(quote.instrument_uid)
+        if context is None:
+            raise ValueError(f"No paper matching context for {quote.instrument_uid}")
+        at = occurred_at if occurred_at is not None else datetime.now(UTC)
+        volume_left = remaining_window_volume_shares
+        results: list[tuple[FillEvent, OrderEvent]] = []
+        for record in list(self._orders_by_key.values()):
+            if record.status not in (
+                OrderStatus.SENT,
+                OrderStatus.ACKED,
+                OrderStatus.PARTIALLY_FILLED,
+            ):
+                continue
+            if record.intent.instrument_uid != quote.instrument_uid:
+                continue
+            remaining_lots = record.intent.qty_lots - record.filled_lots
+            if remaining_lots < 1:
+                continue
+            self._match_sequence += 1
+            partial_intent = record.intent.model_copy(update={"qty_lots": remaining_lots})
+            matched = match_limit_order(
+                partial_intent,
+                order_uuid=record.order_uuid,
+                quote=quote,
+                context=context,
+                occurred_at=at,
+                mono_ns=quote.mono_ns,
+                settlement_date=settlement_date,
+                remaining_window_volume_shares=volume_left,
+                max_quote_age_ms=max_quote_age_ms,
+                quote_age_ms=quote_age_ms,
+                participation_limit=participation_limit,
+                fill_sequence=self._match_sequence,
+            )
+            if not matched.matched or matched.fill is None:
+                continue
+            volume_left = max(
+                Decimal("0"), volume_left - Decimal(matched.fill.qty_lots * context.lot_size)
+            )
+            order_event = self.apply_fill(matched.fill)
+            self._generated_fills.append(matched.fill)
+            results.append((matched.fill, order_event))
+        return results
 
     def _find_by_intent(self, intent_id: UUID) -> _PaperOrder:
         for record in self._orders_by_key.values():

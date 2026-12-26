@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable, Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -48,10 +48,14 @@ def compute_entry_hash(
     trace_id: str,
     payload: Mapping[str, Any],
 ) -> str:
+    occurred = datetime.fromisoformat(occurred_at_iso)
+    if occurred.tzinfo is None or occurred.utcoffset() is None:
+        raise ValueError("occurred_at_iso must be timezone-aware")
+    canonical_time = occurred.astimezone(UTC).isoformat()
     body = canonical_json_bytes(
         {
             "prev_hash": prev_hash,
-            "occurred_at": occurred_at_iso,
+            "occurred_at": canonical_time,
             "event_type": event_type,
             "actor": actor,
             "trace_id": trace_id,

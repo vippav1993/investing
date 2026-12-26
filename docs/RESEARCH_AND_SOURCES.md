@@ -141,8 +141,9 @@ stale/abstain (уже проверено в схеме `BarEvent` и CHECK `bars
     фичей читается read-only при доступности тарифа, с учётом расписания FORTS). Точные SECID/код серии
     получаем запросом `securities` по фильтру рынка/группы инструментов, не выдумываем строку тикера.
   - Ставки денежного рынка и ОФЗ: ключевая ставка ЦБ (<https://www.cbr.ru/hd_base/KeyRate/> — HTTP 200, заголовок
-    «Ключевая ставка Банка России», `verified: 2026-12-24`), RUSFAR (ISS endpoint `/iss/statistics/engines/stock/markets/index/rusfar`
-    отвечает 200 JSON — проверено, точную колонку расчётного значения ставки подтвердить в Фазе 1 `TODO(VERIFY_DATA)`)
+    «Ключевая ставка Банка России», `verified: 2026-12-24`), RUSFAR (поле подтверждено 2026-12-25:
+    исторический `history.CLOSE` для `SECID=RUSFAR`, `BOARDID=MMIX`, текущее `marketdata.CURRENTVALUE` на `MMIX`;
+    блок `analytics` содержит статистику сделок и не является ставкой, свечи `RUSFAR` на MMIX вернули пустой `data`)
     и индекс гособлигаций (код индекса гособлигаций/полной доходности выбирается из `securities` ISS рынка
     `stock/index` по названию/классификации индекса, не захардкожен вслепую). Через дюрацию/чувствительность
     сектора циклических акций к изменению ставки моделируются стресс-сценарии `±300 б.п.`.
@@ -542,7 +543,7 @@ stale/abstain (уже проверено в схеме `BarEvent` и CHECK `bars
      `securities`/`marketdata` спецификации на дату (`LOTSIZE`, `MINSTEP`, `ISIN`, `STATUS`, `SETTLEDATE`),
      сырые `bars` из `history`/`candles` с явным `timeframe` и `tradingsession`, `settlementscalendar` для
      `settlement_date` T+1, исторический состав `IMOEX` с весами и делистингованными тикерами, индексы
-     `MCFTR` и `IMOEX` свечи, RUSFAR (после верификации поля ставки).
+     `MCFTR` и `IMOEX` свечи, RUSFAR (`history.CLOSE` на `MMIX`, поле проверено 2026-12-25).
    - Брокер T-Invest read-only: `MarketDataStream` (реальные котировки/стаканы/статусы на тарифе — проверка
      задержки), `TradingSchedules`, `GetInstrumentBy`/`Shares` (лотность, шаг, маркировка квала/тестов,
      лотность на дату), `GetDividends` (дивиденды брокера), `GetInsiderDeals` (**публичные раскрытые сделки

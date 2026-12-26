@@ -30,7 +30,7 @@ class BrokerPositionView(_PortModel):
     account_id: str = Field(min_length=1)
     instrument_uid: str = Field(min_length=1)
     qty_lots: int
-    settled_qty_lots: int
+    settled_qty_lots: int | None = None
     settlement_date_hint: str | None = None
     average_price: Decimal | None = Field(default=None, gt=0)
 

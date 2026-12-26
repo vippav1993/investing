@@ -1,0 +1,273 @@
+{
+  "report": {
+    "generated_at": "2026-12-25T18:49:08.299810+00:00",
+    "code_version": "7de091c948cf9a2fd5a04f4e6d043f9437a66041",
+    "dataset_hash": "3db3ba0568321f0b30355d94755431fd1a2e84d147d6010a96906489cffad0d5",
+    "experiment_family": "phase1-baseline-iss-imoex12-real-v1",
+    "is_sharpe": "0",
+    "oos_sharpe": "-0.2089997300758258230136564650",
+    "psr": "0.01307775741179612",
+    "dsr": "0.00016273349580070429",
+    "max_dd_is": "0",
+    "max_dd_oos": "0.0073781822930954510833614981",
+    "cash_drag_bps": "0",
+    "n_trials": 8,
+    "total_decisions": 38,
+    "veto_counts": {},
+    "verdict": "REJECTED",
+    "rule_codes": [
+      "IS_SHARPE_NOT_POSITIVE"
+    ],
+    "oos_is_ratio": null,
+    "live_paper_status": "CODE_READY_WAITING_LIVE_TIME"
+  },
+  "dataset_source": "ISS",
+  "dataset_as_of": "2026-12-25T18:48:51.318578+00:00",
+  "dev_window": {
+    "start_date": "2025-09-01",
+    "end_date": "2026-06-01"
+  },
+  "lockbox_window": {
+    "start_date": "2026-06-01",
+    "end_date": "2026-12-25"
+  },
+  "code_version_source": "git_head_ref_file",
+  "limits_sha256": "dc0987d93c0cc3c65c038a909827548ad8d9e4899f5dd86c3563081adaf8f7fe",
+  "param_grid": [
+    {
+      "pullback_rsi_max": "45",
+      "trend_sma_window": 50,
+      "exit_sma_window": 20
+    },
+    {
+      "pullback_rsi_max": "40",
+      "trend_sma_window": 50,
+      "exit_sma_window": 20
+    },
+    {
+      "pullback_rsi_max": "50",
+      "trend_sma_window": 60,
+      "exit_sma_window": 20
+    }
+  ],
+  "primary_param_index": 0,
+  "is_primary_param_sharpe_periodic": "0",
+  "walk_forward": {
+    "horizon_days": 5,
+    "embargo_days": 5,
+    "train_size": 60,
+    "validation_size": 20,
+    "windows_count": 5,
+    "dev_days_total": 189,
+    "dev_days_after_filter_dev_intervals": 186
+  },
+  "psr": "0.01307775741179612",
+  "dsr": "0.00016273349580070429",
+  "psr_dsr_computed": true,
+  "psr_dsr_note": "computed",
+  "min_track_record_length": null,
+  "min_trl_note": "SR <= 0 — MinTRL не применим",
+  "robustness_diagnostics": {
+    "gate_verdict_uses_base_psr_dsr": true,
+    "gate_verdict_note_ru": "Вердикт квант-гейта рассчитан базовыми PSR/DSR из backtest/metrics.py. HAC Newey–West и веса уникальности приведены отдельно как диагностики и не меняют вердикт без отдельного ADR.",
+    "hac_newey_west": {
+      "computed": true,
+      "max_lag": 4,
+      "lag_rule_ru": "floor(4 * (n/100)^(2/9)), ограничено сверху len(returns)-2 (Newey–West 1994)",
+      "mean_return_daily": "-0.00007399055381390691759782263347",
+      "newey_west_factor": "0.8942088983636528189460471853",
+      "hac_se_daily_mean": "0.00003330946395554705289404760342",
+      "t_stat_mean_hac": "-2.221307251075867547312280177",
+      "formula_ru": "Var_HAC(mean) = (s^2 / n) * F_NW, где s^2 = sum((r-mean)^2)/n, F_NW из features.newey_west_variance_factor; t_HAC = mean / sqrt(Var_HAC(mean)). Это t-статистика средней доходности с HAC-поправкой автокорреляции, а НЕ новый PSR.",
+      "note": "computed (диагностика отдельно от вердикта квант-гейта)"
+    },
+    "uniqueness_weights": {
+      "intervals_count": 100,
+      "min": "0.2733333333333333333333333333",
+      "max": "0.7666666666666666666666666667",
+      "mean": "0.301999999999999999999999999",
+      "basis_ru": "Интервалы меток [дата валидации 00:00 UTC, +horizon_days) по уникальным датам валидации OOS; features.uniqueness_weights. OOS доходности постфактум этими весами НЕ пересчитываются."
+    }
+  },
+  "is_trial_ids": [
+    "a98d5d65-e9b0-4d38-ace6-121862a00bf9",
+    "4e623b1c-4463-45af-bf1c-e9bb070f0b95",
+    "4af1e6ba-c959-42fa-9c6d-b09848ec4cf6"
+  ],
+  "oos_trial_ids": [
+    "8fe23a03-d9d4-493f-8065-cf20d8dfe47d",
+    "104009bd-e9da-4563-b408-d73e98a2d045",
+    "e8fcf35e-695c-44d0-ab2c-d434714d6eb7",
+    "5f478416-4242-4838-aa1d-948aad31322b",
+    "d1962699-7ba5-4193-847f-e9c8c20357ca"
+  ],
+  "lockbox_evaluated": false,
+  "lockbox_trial_id": null,
+  "lockbox_trials_count_sql": 0,
+  "lockbox_metrics": null,
+  "lockbox_not_used_in_is_oos_verdict_note": "Вердикт квант-гейта выше рассчитан по IS/OOS. Чистый lockbox обязателен для решения о капитале; его метрики не подгоняли параметры и приведены отдельно.",
+  "tax": {
+    "is_primary": {
+      "scope": "IS_SIM",
+      "account_kind": "BROKERAGE (налоговый резидент, обычный счёт; ИИС-вычеты отдельно не смешиваются)",
+      "tax_rules_version": 1,
+      "tax_rules_verified_at": "2026-12-25",
+      "events_processed": 1,
+      "closed_lots_count": 0,
+      "open_lots_remaining": 0,
+      "total_agent_tax_rub": "0",
+      "total_taxpayer_tax_after_loss_carryforward_rub": "0",
+      "dividend_tax_assessed_total_rub": "0",
+      "total_contribution_tax_benefit_rub": "0",
+      "final_nav_rub_pre_nk_tax": "1000000",
+      "tax_adjusted_final_nav_estimate_rub": "1000000",
+      "xirr_pre_nk_tax": "0.0",
+      "xirr_after_tax_estimate": "0.0",
+      "xirr_note": "XIRR по паре потоков начальный капитал -> конечный NAV (без промежуточных выводов/взносов); при отсутствии корня = null.",
+      "tax_separation_note": "Sharpe/PSR/DSR в отчёте посчитаны ДО налога НК РФ (после брокерских комиссий и импакта). Здесь приведён отдельный расчёт налога по ст. 214.1/214.9/219.1/220.1/224 НК РФ через TaxEngine; вычеты на взнос ИИС в доходность/Sharpe/alpha не включены."
+    },
+    "oos_folds_separate": {
+      "basis": "сумма независимых симуляций по каждому OOS-фолду (межфолдовый перенос убытков между отдельными прогонами не применяется — консервативная отдельная оценка, не единая налоговая декларация OOS)",
+      "sum_taxpayer_tax_after_loss_carryforward_rub": "0",
+      "per_fold": [
+        {
+          "scope": "OOS_FOLD_SIM_0",
+          "account_kind": "BROKERAGE (налоговый резидент, обычный счёт; ИИС-вычеты отдельно не смешиваются)",
+          "tax_rules_version": 1,
+          "tax_rules_verified_at": "2026-12-25",
+          "events_processed": 11,
+          "closed_lots_count": 5,
+          "open_lots_remaining": 0,
+          "total_agent_tax_rub": "0",
+          "total_taxpayer_tax_after_loss_carryforward_rub": "0",
+          "dividend_tax_assessed_total_rub": "0",
+          "total_contribution_tax_benefit_rub": "0",
+          "final_nav_rub_pre_nk_tax": "997766.90",
+          "tax_adjusted_final_nav_estimate_rub": "997766.90",
+          "xirr_pre_nk_tax": "-0.007527019185",
+          "xirr_after_tax_estimate": "-0.007527019185",
+          "xirr_note": "XIRR по паре потоков начальный капитал -> конечный NAV (без промежуточных выводов/взносов); при отсутствии корня = null.",
+          "tax_separation_note": "Sharpe/PSR/DSR в отчёте посчитаны ДО налога НК РФ (после брокерских комиссий и импакта). Здесь приведён отдельный расчёт налога по ст. 214.1/214.9/219.1/220.1/224 НК РФ через TaxEngine; вычеты на взнос ИИС в доходность/Sharpe/alpha не включены."
+        },
+        {
+          "scope": "OOS_FOLD_SIM_1",
+          "account_kind": "BROKERAGE (налоговый резидент, обычный счёт; ИИС-вычеты отдельно не смешиваются)",
+          "tax_rules_version": 1,
+          "tax_rules_verified_at": "2026-12-25",
+          "events_processed": 7,
+          "closed_lots_count": 3,
+          "open_lots_remaining": 0,
+          "total_agent_tax_rub": "0",
+          "total_taxpayer_tax_after_loss_carryforward_rub": "0",
+          "dividend_tax_assessed_total_rub": "0",
+          "total_contribution_tax_benefit_rub": "0",
+          "final_nav_rub_pre_nk_tax": "998509.44",
+          "tax_adjusted_final_nav_estimate_rub": "998509.44",
+          "xirr_pre_nk_tax": "-0.005221515213",
+          "xirr_after_tax_estimate": "-0.005221515213",
+          "xirr_note": "XIRR по паре потоков начальный капитал -> конечный NAV (без промежуточных выводов/взносов); при отсутствии корня = null.",
+          "tax_separation_note": "Sharpe/PSR/DSR в отчёте посчитаны ДО налога НК РФ (после брокерских комиссий и импакта). Здесь приведён отдельный расчёт налога по ст. 214.1/214.9/219.1/220.1/224 НК РФ через TaxEngine; вычеты на взнос ИИС в доходность/Sharpe/alpha не включены."
+        },
+        {
+          "scope": "OOS_FOLD_SIM_2",
+          "account_kind": "BROKERAGE (налоговый резидент, обычный счёт; ИИС-вычеты отдельно не смешиваются)",
+          "tax_rules_version": 1,
+          "tax_rules_verified_at": "2026-12-25",
+          "events_processed": 1,
+          "closed_lots_count": 0,
+          "open_lots_remaining": 0,
+          "total_agent_tax_rub": "0",
+          "total_taxpayer_tax_after_loss_carryforward_rub": "0",
+          "dividend_tax_assessed_total_rub": "0",
+          "total_contribution_tax_benefit_rub": "0",
+          "final_nav_rub_pre_nk_tax": "1000000",
+          "tax_adjusted_final_nav_estimate_rub": "1000000",
+          "xirr_pre_nk_tax": "0.0",
+          "xirr_after_tax_estimate": "0.0",
+          "xirr_note": "XIRR по паре потоков начальный капитал -> конечный NAV (без промежуточных выводов/взносов); при отсутствии корня = null.",
+          "tax_separation_note": "Sharpe/PSR/DSR в отчёте посчитаны ДО налога НК РФ (после брокерских комиссий и импакта). Здесь приведён отдельный расчёт налога по ст. 214.1/214.9/219.1/220.1/224 НК РФ через TaxEngine; вычеты на взнос ИИС в доходность/Sharpe/alpha не включены."
+        },
+        {
+          "scope": "OOS_FOLD_SIM_3",
+          "account_kind": "BROKERAGE (налоговый резидент, обычный счёт; ИИС-вычеты отдельно не смешиваются)",
+          "tax_rules_version": 1,
+          "tax_rules_verified_at": "2026-12-25",
+          "events_processed": 21,
+          "closed_lots_count": 10,
+          "open_lots_remaining": 0,
+          "total_agent_tax_rub": "0",
+          "total_taxpayer_tax_after_loss_carryforward_rub": "0",
+          "dividend_tax_assessed_total_rub": "0",
+          "total_contribution_tax_benefit_rub": "0",
+          "final_nav_rub_pre_nk_tax": "996128.52",
+          "tax_adjusted_final_nav_estimate_rub": "996128.52",
+          "xirr_pre_nk_tax": "-0.013784819424",
+          "xirr_after_tax_estimate": "-0.013784819424",
+          "xirr_note": "XIRR по паре потоков начальный капитал -> конечный NAV (без промежуточных выводов/взносов); при отсутствии корня = null.",
+          "tax_separation_note": "Sharpe/PSR/DSR в отчёте посчитаны ДО налога НК РФ (после брокерских комиссий и импакта). Здесь приведён отдельный расчёт налога по ст. 214.1/214.9/219.1/220.1/224 НК РФ через TaxEngine; вычеты на взнос ИИС в доходность/Sharpe/alpha не включены."
+        },
+        {
+          "scope": "OOS_FOLD_SIM_4",
+          "account_kind": "BROKERAGE (налоговый резидент, обычный счёт; ИИС-вычеты отдельно не смешиваются)",
+          "tax_rules_version": 1,
+          "tax_rules_verified_at": "2026-12-25",
+          "events_processed": 3,
+          "closed_lots_count": 1,
+          "open_lots_remaining": 0,
+          "total_agent_tax_rub": "0",
+          "total_taxpayer_tax_after_loss_carryforward_rub": "0",
+          "dividend_tax_assessed_total_rub": "0",
+          "total_contribution_tax_benefit_rub": "0",
+          "final_nav_rub_pre_nk_tax": "999395.56",
+          "tax_adjusted_final_nav_estimate_rub": "999395.56",
+          "xirr_pre_nk_tax": "-0.002099576636",
+          "xirr_after_tax_estimate": "-0.002099576636",
+          "xirr_note": "XIRR по паре потоков начальный капитал -> конечный NAV (без промежуточных выводов/взносов); при отсутствии корня = null.",
+          "tax_separation_note": "Sharpe/PSR/DSR в отчёте посчитаны ДО налога НК РФ (после брокерских комиссий и импакта). Здесь приведён отдельный расчёт налога по ст. 214.1/214.9/219.1/220.1/224 НК РФ через TaxEngine; вычеты на взнос ИИС в доходность/Sharpe/alpha не включены."
+        }
+      ]
+    }
+  },
+  "benchmarks": {
+    "is_window": {
+      "mcftr_return_bps": "261.7133305240286549077199413",
+      "mcftr_basis": "first_close_to_last_close_of_MCFTR_bars_in_[2025-09-24,2025-12-16] (без учёта задержек доступности после close)",
+      "mcftr_bars_count": 60,
+      "rusfar_cash_yield": {
+        "available": true,
+        "yield_rub": "37676.16",
+        "total_days": 84,
+        "covered_days": 84,
+        "missing_rate_days_count": 0,
+        "missing_rate_sample_dates": [],
+        "cash_weighted_avg_rate_percent": "16.37119047619047619047619048",
+        "haircut_bps": "0",
+        "basis": "ACT_365_DAILY_PIT_RUSFAR_MINUS_HAIRCUT",
+        "included_in_cash_ledger": false,
+        "note": "Справочный доход/бенчмарк денежного рынка по PIT ставкам RUSFAR на остаток свободного кэша; не является проводкой cash_ledger (фактический процентный доход брокера попадает в кассу только из реальных операций брокера, иначе NAV был бы завышен дважды)."
+      },
+      "reference_cash_rub": "1000000",
+      "window_calendar_days": 84
+    },
+    "oos_window": {
+      "mcftr_return_bps": "126.7124335966740595007193404",
+      "mcftr_basis": "first_close_to_last_close_of_MCFTR_bars_in_[2025-12-22,2026-05-18] (без учёта задержек доступности после close)",
+      "mcftr_bars_count": 100,
+      "rusfar_cash_yield": {
+        "available": true,
+        "yield_rub": "61013.15",
+        "total_days": 148,
+        "covered_days": 148,
+        "missing_rate_days_count": 0,
+        "missing_rate_sample_dates": [],
+        "cash_weighted_avg_rate_percent": "15.04716216216216216216216216",
+        "haircut_bps": "0",
+        "basis": "ACT_365_DAILY_PIT_RUSFAR_MINUS_HAIRCUT",
+        "included_in_cash_ledger": false,
+        "note": "Справочный доход/бенчмарк денежного рынка по PIT ставкам RUSFAR на остаток свободного кэша; не является проводкой cash_ledger (фактический процентный доход брокера попадает в кассу только из реальных операций брокера, иначе NAV был бы завышен дважды)."
+      },
+      "reference_cash_rub": "1000000",
+      "window_calendar_days": 148
+    }
+  }
+}

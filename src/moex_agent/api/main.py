@@ -1,23 +1,48 @@
 from __future__ import annotations
 
 import secrets
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Coroutine, Mapping
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from pathlib import Path
+from typing import Annotated, Any, TypeVar
+from uuid import UUID
 
 import structlog
-from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, generate_latest
 from pydantic import ValidationError
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
+from moex_agent.analytics.service import (
+    DirectionFilter,
+    PostgresAnalyticsService,
+    SourceFilter,
+    TradeSort,
+    TradeStatusFilter,
+)
+from moex_agent.analytics.trades import RegistryDataError
 from moex_agent.core.config import Settings
 from moex_agent.core.logging import configure_logging, new_trace_id
 from moex_agent.core.signal import Signal
 
+_ResultT = TypeVar("_ResultT")
+
 EXPECTED_ALEMBIC_REVISION = "0001_phase0_schema"
+_STATIC_UI_DIR = Path(__file__).resolve().parent / "static"
+_UI_SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+        "img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'none'; object-src 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
 
 UNAUTHORIZED_REQUESTS = Counter(
     "moex_agent_unauthorized_requests_total",
@@ -125,5 +150,168 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "note": "Validation only in Phase 0. Execution requires Risk Kernel + L1/L2 downstream.",
         }
 
+    analytics_service = PostgresAnalyticsService(
+        engine,
+        mark_stale_after_seconds=cfg.analytics_mark_stale_after_seconds,
+        trading_env=cfg.trading_env.value,
+        paper_window_started_at=cfg.paper_window_started_at,
+    )
     app.state.settings = cfg
+    app.state.analytics_service = analytics_service
+
+    async def _run_analytics(call: Coroutine[Any, Any, _ResultT]) -> _ResultT:
+        try:
+            return await call
+        except RegistryDataError as exc:
+            trace_id = new_trace_id()
+            logger.warning("analytics_data_incomplete", trace_id=trace_id, reason_code=exc.code)
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "analytics_data_incomplete", "reason_code": exc.code},
+            ) from exc
+        except Exception as exc:
+            trace_id = new_trace_id()
+            logger.error("analytics_unavailable", trace_id=trace_id, error_type=type(exc).__name__)
+            raise HTTPException(status_code=503, detail={"code": "analytics_unavailable"}) from exc
+
+    @app.get("/internal/v1/analytics/signals", dependencies=[Depends(require_api_token)])
+    async def list_signals_analytics(
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+        offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+        ticker: Annotated[str | None, Query(min_length=1, max_length=32)] = None,
+        class_code: Annotated[str | None, Query(min_length=1, max_length=16)] = None,
+        strategy_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+        source: SourceFilter | None = None,
+        direction: DirectionFilter | None = None,
+        risk_approved: bool | None = None,
+        was_executed: bool | None = None,
+        active_only: bool = False,
+        signal_id: UUID | None = None,
+    ) -> dict[str, Any]:
+        return await _run_analytics(
+            analytics_service.list_signals(
+                limit=limit,
+                offset=offset,
+                ticker=ticker,
+                class_code=class_code,
+                strategy_id=strategy_id,
+                source=source,
+                direction=direction,
+                risk_approved=risk_approved,
+                was_executed=was_executed,
+                active_only=active_only,
+                signal_id=signal_id,
+            )
+        )
+
+    @app.get(
+        "/internal/v1/analytics/signals/{signal_id}",
+        dependencies=[Depends(require_api_token)],
+    )
+    async def get_signal_analytics_chain(signal_id: UUID) -> dict[str, Any]:
+        result = await _run_analytics(analytics_service.get_signal_chain(signal_id))
+        if result is None:
+            raise HTTPException(status_code=404, detail="signal_not_found")
+        return result
+
+    @app.get("/internal/v1/analytics/trades", dependencies=[Depends(require_api_token)])
+    async def list_trades_analytics(
+        account_id: Annotated[str, Query(min_length=1, max_length=64)],
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+        offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+        ticker: Annotated[str | None, Query(min_length=1, max_length=32)] = None,
+        class_code: Annotated[str | None, Query(min_length=1, max_length=16)] = None,
+        status: TradeStatusFilter | None = None,
+        signal_id: UUID | None = None,
+        sort: TradeSort = "opened_at",
+    ) -> dict[str, Any]:
+        return await _run_analytics(
+            analytics_service.list_trades(
+                account_id=account_id,
+                limit=limit,
+                offset=offset,
+                ticker=ticker,
+                class_code=class_code,
+                status=status,
+                signal_id=signal_id,
+                sort=sort,
+            )
+        )
+
+    @app.get(
+        "/internal/v1/analytics/trades/{cycle_id}",
+        dependencies=[Depends(require_api_token)],
+    )
+    async def get_trade_analytics_detail(
+        cycle_id: UUID,
+        account_id: Annotated[str, Query(min_length=1, max_length=64)],
+    ) -> dict[str, Any]:
+        result = await _run_analytics(
+            analytics_service.get_trade_detail(account_id=account_id, cycle_id=cycle_id)
+        )
+        if result is None:
+            raise HTTPException(status_code=404, detail="trade_not_found")
+        return result
+
+    @app.get("/internal/v1/analytics/market/bars", dependencies=[Depends(require_api_token)])
+    async def get_market_bars_analytics(
+        instrument_uid: Annotated[str, Query(min_length=1, max_length=128)],
+        timeframe: Annotated[str, Query(pattern=r"^\d+[smhd]$")] = "1m",
+        limit: Annotated[int, Query(ge=1, le=2000)] = 300,
+        source: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+    ) -> dict[str, Any]:
+        return await _run_analytics(
+            analytics_service.list_bars(
+                instrument_uid=instrument_uid,
+                timeframe=timeframe,
+                limit=limit,
+                source=source,
+            )
+        )
+
+    @app.get("/internal/v1/analytics/context", dependencies=[Depends(require_api_token)])
+    async def get_context_analytics() -> dict[str, Any]:
+        return await _run_analytics(analytics_service.get_context())
+
+    @app.get("/internal/v1/analytics/portfolio", dependencies=[Depends(require_api_token)])
+    async def get_portfolio_analytics(
+        account_id: Annotated[str, Query(min_length=1, max_length=64)],
+    ) -> dict[str, Any]:
+        return await _run_analytics(analytics_service.get_portfolio(account_id=account_id))
+
+    # Static UI shell only: contains no data, tokens or secrets. Every data request from JS
+    # calls the X-API-Key protected endpoints above. Fixed filenames -> no path traversal.
+    dashboard_html = (_STATIC_UI_DIR / "dashboard.html").read_text(encoding="utf-8")
+    dashboard_js = (_STATIC_UI_DIR / "dashboard.js").read_text(encoding="utf-8")
+    dashboard_css = (_STATIC_UI_DIR / "dashboard.css").read_text(encoding="utf-8")
+
+    @app.get("/favicon.ico", response_model=None, include_in_schema=False)
+    async def favicon() -> Response:
+        return Response(status_code=204, headers=_UI_SECURITY_HEADERS)
+
+    @app.get("/dashboard", response_model=None)
+    @app.get("/dashboard/", response_model=None, include_in_schema=False)
+    async def dashboard_page() -> HTMLResponse:
+        return HTMLResponse(
+            content=dashboard_html,
+            media_type="text/html; charset=utf-8",
+            headers=_UI_SECURITY_HEADERS,
+        )
+
+    @app.get("/dashboard/dashboard.js", response_model=None, include_in_schema=False)
+    async def dashboard_script() -> Response:
+        return Response(
+            content=dashboard_js,
+            media_type="text/javascript; charset=utf-8",
+            headers=_UI_SECURITY_HEADERS,
+        )
+
+    @app.get("/dashboard/dashboard.css", response_model=None, include_in_schema=False)
+    async def dashboard_styles() -> Response:
+        return Response(
+            content=dashboard_css,
+            media_type="text/css; charset=utf-8",
+            headers=_UI_SECURITY_HEADERS,
+        )
+
     return app

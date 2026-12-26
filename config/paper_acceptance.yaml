@@ -1,0 +1,45 @@
+# Зафиксированные ДО старта живого paper окна пороги приёмки TCA и параметры серии unitized NAV.
+# Отдельный файл от config/risk_limits.yaml: добавление/изменение риск-лимитов в risk_limits.yaml
+# регулируется assert_config_change_permitted и HumanAdrApproval. Здесь фиксируется порог приёмки DoD №5
+# (отклонение наблюдаемых издержек от модели не выше порога) — ужесточение/создание нового гейта,
+# а не ослабление риск-лимитов. Изменение порога после начала PAPER_WINDOW_STARTED_AT требует ADR и
+# нового окна живого paper (до человеческого решения данный файл в окно не переносится).
+version: 1
+verified_at: 2026-12-26
+notes: >
+  TCA считает отклонение наблюдаемой полной стоимости исполнения от PIT-модели. Опорная цена прибытия
+  (arrival proxy) — последний PIT-бар инструмента с end_ts <= trade_ts и available_ts <= trade_ts.
+  Наблюдаемая стоимость в б.п. = знаковое проскальзывание (fill_price - arrival)/arrival (для SELL со знаком минус)
+  + фактическая комиссия fills.commission_rub в б.п. от оборота fill. Модельная стоимость в б.п. =
+  square-root impact (model_impact_y * sigma_day_bps * sqrt(qty_shares/adv_shares)) + модельная комиссия тарифа
+  model_tariff_commission_rate. Тариф выставлен по подтверждению оператора для контура T-Invest Sandbox:
+  фактическая комиссия ~0,05% = 0,0005 доли (5 б.п.), подтверждена человеком 2026-12-26 ДО старта живого paper окна
+  (окно PAPER_WINDOW_STARTED_AT на момент правки ещё не стартовало). ADV в штуках и дневная волатильность
+  sigma_day_bps считаются строго по PIT-барам перед сделкой (окна model_adv_window_bars / model_sigma_window_bars).
+  Если хотя бы одна сделка окна не имеет достаточной PIT-истории или лотности или цены прибытия, TCA помечается
+  tca_complete=false и tca_within_threshold=null (мет критерия всегда false — частичное среднее не выдаётся за полное).
+  Порог применяется к mean_abs_deviation_bps (среднему модулю отклонения от модели), чтобы не скрывать ни
+  ухудшение против модели, ни систематическую ошибку модели в другую сторону.
+
+tca_threshold_configured: true
+tca_max_mean_abs_deviation_bps: "25"
+tca_min_fills_for_evaluation: 1
+tca_threshold_law_ref: "ТЗ Фаза 1 DoD №5: отклонение фактических/наблюдаемых издержек от модели <= порога YAML до старта окна"
+
+model_tariff_name: "CUSTOM"
+model_tariff_commission_rate: "0.0005"
+model_tariff_min_commission_rub: "0"
+model_tariff_exchange_fee_rate: "0"
+model_tariff_verified_at: 2026-12-26
+model_tariff_source_url: "https://www.tbank.ru/invest/tariffs/"
+
+model_impact_y: "1.0"
+model_liquidity_haircut: "0.5"
+model_adv_window_bars: 20
+model_sigma_window_bars: 20
+
+# Ежедневный ряд unitized NAV и риск-метрики портфеля.
+min_nav_series_span_days_for_maxdd: 7
+sharpe_min_daily_returns: 20
+risk_free_rate_annual: "0"
+max_series_points_returned: 120

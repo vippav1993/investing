@@ -13,11 +13,17 @@ runbook'и боевого контура, которые будут провер
 
 1. Установить Docker Desktop (движок Linux containers), Python 3.12 и `uv` (`python -m pip install --user uv`).
 2. Сгенерировать локальный `.env` со случайными паролями и токеном API (файл `.env` в `.gitignore` и в `.dockerignore`,
-   команда отказывается перезаписывать существующий `.env` без явного `--force`):
+   команда отказывается перезаписывать существующий `.env` без явного `--force`; `init_env.py` пишет окончания строк **LF**
+   на всех ОС — это обязательно для `set -a; . ./.env; set +a` в bash, иначе `\r` попадает в `DB_PORT`/пароли и `docker compose`
+   падает с `invalid hostPort`. Если `.env` уже скопирован с Windows и содержит CRLF, выполните `sed -i 's/\r$//' .env`):
 
    ```bash
    python scripts/init_env.py
    ```
+
+   При запуске скриптов на VPS через `ssh ... sudo bash script.sh < /dev/null` (скрипт предварительно копировать `scp`, не вставлять
+   многострочный текст интерактивно в PowerShell) у всех команд `docker compose exec -T` и `docker compose run` указывайте `< /dev/null`,
+   чтобы они не вычитывали остаток bash-скрипта из stdin.
 
 3. Поднять стек (PostgreSQL 16 → миграция `alembic upgrade head` под владельцем БД → запуск `app` под
    ограниченной ролью `moex_app`):
@@ -275,3 +281,109 @@ runbook'и боевого контура, которые будут провер
 Фазы 3 (сам canary начинается строго в `L2` с отдельным жёстким YAML-профилем, например дневной убыток canary
 1% и просадка canary 5% → `CANCEL_ONLY` → `REDUCE_ONLY` и блок до человека, и проверкой лотности 1 лота к
 `max_ticker` от canary-капитала).
+
+
+## C. WAL-архивация, проверяемые бэкапы и PITR на VPS — настроено и испытано (2026-12-26)
+
+### C1. Где лежит и как устроено на текущем VPS
+
+Bash-скрипты находятся в репозитории (`scripts/ops/*.sh`, только bash с LF) и скопированы на VPS в `/opt/investing/scripts/ops/` (SHA-256 локальных и серверных копий проверены и совпадают). PowerShell-скрипт копирования на ПК — `scripts/ops/pull_backups_to_windows.ps1` (см. C4).
+
+**Конфигурация `archive_mode` на текущем VPS (серверный `docker-compose.yml`, секция `db.command`):** `archive_mode=on`, `archive_timeout=300` (`5min`) и атомарный сжатый `archive_command`:
+`test ! -f /wal_archive/%f.gz && gzip -c %p > /wal_archive/.%f.gz.tmp && mv /wal_archive/.%f.gz.tmp /wal_archive/%f.gz`.
+**Почему gzip обязателен здесь:** при `archive_timeout = 5min` PostgreSQL закрывает и архивирует полный сегмент WAL по 16 МБ каждые 5 минут даже при нулевой активности БД (пустые страницы добиваются до 16 МБ). Замер на живом сервере дал `21` сегмент = `257 МБ` менее чем за 30 минут — без сжатия это около **4,6 ГБ в сутки**, что заполнило бы диск `9,1 ГБ` меньше чем за сутки (риск был пойман и устранён сразу на первых сегментах). Сжатые пустые/слабо нагруженные сегменты занимают от сотен килобайт до ~1,8 МБ. Ранее заархивированные 21 несжатый сегмент были перепакованы в `.gz` с проверкой SHA-256 распакованного содержимого до удаления оригинала — каталог WAL сократился с `257 МБ` до `6.1 МБ`, а свободное место на диске выросло с `2.8 ГБ` до `3.0 ГБ`. После этого вместе с атомарным `mv` гарантируется, что `archive_command` никогда не отдаёт половинчатый файл в архив и не перезаписывает уже заархивированный сегмент.
+
+- `scripts/ops/pg_logical_backup_verify.sh` — логический бэкап с проверкой восстановления:
+  1. `pg_dump -Fc --no-owner` рабочей БД `moex` в файл `/opt/backups/moex/logical/moex_<UTCштамп>.dump` (через поток `docker compose exec` на диск хоста — секрет передаётся только через `PGPASSWORD` env).
+  2. Создаёт изолированную временную БД `moex_restore_verify_<hex>` и выполняет в неё реальный `pg_restore --exit-on-error --no-owner`.
+  3. Сравнивает с БД-источником ревизию `alembic_version`, числа строк `audit_log`, `orders`, `fills`, `signals`, `cash_ledger`, `position_ledger` и суммы `cash_ledger.amount_rub` и `position_ledger.qty_lots_delta`.
+  4. Подключается из контейнера `app` к восстановленной временной БД и выполняет полную `moex_agent.core.audit.verify_audit_chain` (все хеши от `GENESIS_PREV_HASH` — при повреждении любого поля или порядка строк функция бросает `AuditChainError` и скрипт выходит с ошибкой).
+  5. В `finally` (`trap EXIT`) удаляет временную БД (даже при сбое) и на успешном пути прямым запросом в `pg_database` проверяет `count(*) == 0`.
+  6. Ротация: оставляет не более `KEEP_DUMPS` (по умолчанию **30**) последних дампов в `/opt/backups/moex/logical/` (~9 МБ суммарно на 30 дампов). Печатает JSON с `ok` (`true` только при всех совпадениях и удалении временной БД).
+
+- `scripts/ops/pg_basebackup_and_rotate.sh` — физический базовый бэкап с проверкой манифеста:
+  1. Проверяет `SHOW archive_mode == 'on'` (иначе отказ с `exit 2` — без WAL-архива физический бэкап для PITR не используется).
+  2. Выполняет `pg_basebackup -h /var/run/postgresql -U $POSTGRES_USER -D /basebackup/base_<UTCштамп> -Fp -X stream --checkpoint=fast` внутри контейнера `db` под ОС-пользователем `postgres` (`-u postgres`). Используется локальный Unix-сокет (`local replication all trust` в штатном `pg_hba.conf` образа `postgres:16`), поэтому не нужны TCP-правила `replication` в `pg_hba.conf` и пароль не ходит по сети. Том `/opt/backups/moex/base` смонтирован в `db` как `/basebackup`.
+  3. Обязательно запускает `pg_verifybackup` (сверка SHA-256 всех файлов из `backup_manifest` и читаемость WAL через `pg_waldump`). Plain-формат `-Fp` выбран специально потому, что `pg_verifybackup` работает именно с распакованным каталогом данных (на каталоге с `base.tar.gz` без распаковки `pg_verifybackup` падает — проверено экспериментально).
+  4. Только после успешного бэкапа **и** успешного `pg_verifybackup` удаляет старые базы сверх `KEEP_BASES` (по умолчанию 3) и сегменты WAL в `/opt/backups/moex/wal` старше `KEEP_WAL_DAYS` суток (по умолчанию 7 суток; шаблон только готовых сегментов `000000*`, без временных `.%f.tmp`). При сбое на любом шаге недостроенный каталог `base_<штамп>` удаляется `trap`, а старые бэкапы и архив WAL не трогаются.
+
+- `scripts/ops/pitr_drill.sh` — повторяемое автоматическое испытание PITR (не разрушает и не перезаписывает рабочие данные):
+  - создаёт отдельную тестовую БД `moex_pitr_probe_<hex>` и таблицу `probe` с меткой `IN_BASE`;
+  - снимает свежий базовый бэкап (`pg_basebackup -Fp -X stream`) во временный каталог и проверяет его `pg_verifybackup`;
+  - вставляет `BEFORE_TARGET`, фиксирует `clock_timestamp()` сервера (`T_target`), ждёт 2 с, вставляет `AFTER_TARGET` (`T_after > T_target`), делает `pg_switch_wal()` и ждёт увеличения `archived_count` без увеличения `failed_count` (проверка до 25 с);
+  - копирует базовый бэкап в отдельный временный `PGDATA` на хосте, дописывает в `postgresql.auto.conf`:
+    `restore_command = 'if [ -f /wal_archive/%f.gz ]; then gunzip -c /wal_archive/%f.gz > %p; else cp /wal_archive/%f %p; fi'` (читает и сжатые `.gz`, и старые несжатые сегменты), `recovery_target_time = '<T_target>'`, `recovery_target_action = 'promote'`,
+    `port = 5433`, `listen_addresses = ''`, `unix_socket_directories = '/run/pitr_sock'`, создаёт пустой файл `recovery.signal` (обязателен для архивного восстановления PostgreSQL 12+);
+  - запускает временный контейнер того же запиненного образа PostgreSQL с `--network=none`, `--user 999:999` (uid `postgres` в образе), смонтированным Unix-сокетом и **только чтение** (`:ro`) каталогом `/wal_archive`;
+  - ждёт появления ответа `pg_is_in_recovery() = f` (до 120 с) и проверяет, что `string_agg(label, ',' ORDER BY id)` в `probe` равно строго `IN_BASE,BEFORE_TARGET`;
+  - в `trap EXIT` при любом исходе удаляет контейнер, все временные каталоги и временную тестовую БД на рабочем кластере (а на успешном пути проверяет отсутствие строки в `pg_database`).
+
+Как воспроизвести ручные проверки (выполняются на VPS под root, например через `sudo` из SSH-сессии):
+
+```bash
+sudo /opt/investing/scripts/ops/pg_logical_backup_verify.sh
+sudo /opt/investing/scripts/ops/pg_basebackup_and_rotate.sh
+sudo /opt/investing/scripts/ops/pitr_drill.sh
+```
+
+Все три команды безопасны для рабочей БД `moex` и `/dashboard` (рабочие таблицы и рабочий том `pgdata` не перезаписываются). Фактические результаты контрольных прогонов 26.12.2026: логический цикл `ok: true` после человеческого L2-теста (`audit_rows_verified = 155`, восстановление за `1.228 s`); PITR с gzip WAL-архивом — `ok: true`, `rc = 0`, `pitr_seconds_to_promote = 9.508 s` при `T_target = 2026-12-26 13:16:49.627982+00` (`AFTER_TARGET` в `13:16:51.632033+00` отсутствует, `pg_is_in_recovery() = false`, `failed_count = 0`).
+
+Проверка `archive` и архиватора:
+
+```bash
+cd /opt/investing && sudo docker compose exec -T -u postgres db psql -d postgres -c "SELECT archived_count, failed_count, last_archived_time, last_failed_time FROM pg_stat_archiver;"
+```
+
+Ожидание здоровья: `failed_count` не растёт между проверками, а `last_failed_time` пуст (`NULL`) или не меняется после старта (если `failed_count` начнёт расти — смотреть `sudo docker compose logs --tail=80 db` и права `/opt/backups/moex/wal`, который должен принадлежать `uid=999` пользователя `postgres` контейнера).
+
+### C2. Расписание cron на текущем VPS (уже установлено и активно)
+
+- `/etc/cron.d/moex-session-calendar` — ежедневно в `20:35 UTC` (`23:35 МСК`): `/opt/investing/ops/sync_session_calendar.sh` → лог `/var/log/moex-calendar-sync.log` (дописывает торговые дни `main` по факту SBER `TRADINGSESSION=1` из MOEX ISS — для критерия `MAIN_TRADING_DAYS_20`).
+- `/etc/cron.d/moex-backups`:
+  - `21:10 UTC` (`00:10 МСК`) — `pg_logical_backup_verify.sh` → лог `/var/log/moex-logical-backup.log`;
+  - `21:30 UTC` (`00:30 МСК`) — `pg_basebackup_and_rotate.sh` → лог `/var/log/moex-basebackup.log`.
+
+Проверка, что задания реально отработали ночью (на следующий день): открыть хвосты двух логов в `/var/log/` — последняя строка каждого JSON должна иметь `"ok": true`.
+
+### C3. Боевой ручной PITR на новом чистом томе (когда реально нужно восстановление всего кластера на момент T)
+
+Никогда не делайте PITR поверх существующего живого `pgdata` без предварительного полного снимка/остановки старого тома — восстановление запускается **только на пустом, новом каталоге `PGDATA`**.
+
+1. Остановить торговый/докер-стек (`sudo docker compose stop app db`, если восстановление на текущей ВМ и это разрешено человеком) и перенести/сохранить старый том `pgdata` под другим именем (снимок диска в Yandex Cloud или копия каталога на холодном носителе) — чтобы можно было откатиться.
+2. Выбрать проверенный базовый каталог из `/opt/backups/moex/base/base_<дата_время>` (тот, что старше целевого момента времени `T` — базовый бэкап обязан быть снят ДО момента `T`, а WAL в архиве обязан покрывать интервал от базы до `T`) и убедиться в наличии нужных WAL-файлов в `/opt/backups/moex/wal` (если бэкапы лежат только в оффсайт-копии — сначала скачать их на новый сервер и положить в эти каталоги).
+3. Скопировать базовый каталог в новый пустой каталог с правами `uid=999` (`postgres` контейнера): `chown -R 999:999 <новый_PGDATA>` и `chmod 700 <новый_PGDATA>`; убедиться, что `pg_wal` на месте (`-X stream` уже положил начальный WAL в `pg_wal`), что старого `postmaster.pid` нет (в plain-бэкапе `pg_basebackup` его не создаёт, проверить) и создать пустой `recovery.signal` в `<новый_PGDATA>/recovery.signal`.
+4. Дописать в `<новый_PGDATA>/postgresql.auto.conf` строки:
+   - `restore_command = 'if [ -f /wal_archive/%f.gz ]; then gunzip -c /wal_archive/%f.gz > %p; else cp /wal_archive/%f %p; fi'` (поддерживает и `.gz`-сжатые сегменты текущего `archive_command`, и любые ранее сохранённые несжатые)
+   - `recovery_target_time = 'YYYY-MM-DD HH:MM:SS.US+00'` (момент строго после последней нужной транзакции; для цели по LSN вместо времени можно `recovery_target_lsn = 'X/Y'`)
+   - `recovery_target_action = 'promote'`
+   - `port = 5432` (и временно `listen_addresses = '127.0.0.1'`, чтобы база не торговала до сверки).
+5. Запустить на этот новый том PostgreSQL (например отдельным контейнером того же запиненного образа `postgres:16-bookworm@sha256:...` с mount нового каталога в `/var/lib/postgresql/data` и mount архива `/opt/backups/moex/wal` в `/wal_archive:ro`), дождаться в логе `recovery has paused`/`promoting` и проверки `SELECT pg_is_in_recovery();` → `f`. Сначала провести проверки на отдельном порту (как в `pitr_drill.sh`): ревизия `alembic_version`, суммы и счётчики леджеров, `verify_audit_chain` полностью, отсутствие открытых лишних транзакций.
+6. Только затем подключить восстановленный кластер к приложению (подменив старый том через `docker compose` volume override на новый том или пересозданием стека на новом томе), и **обязательно до включения торговли** выполнить первичную сверку с брокером (`PeriodicReconcileRunner` / `run_sandbox_contour.py` pre-start reconcile + `TInvestOrderRecovery`): все сделки и заявки, совершённые у брокера после момента восстановления дампа/WAL, должны быть сопоставлены и учтены по правилам B3 (старый бэкап не знает поздних сделок у брокера — без этой сверки торговля запрещена; при расхождении сработает `EXTERNAL_TRADE`/`ORDER_MISMATCH` → `HALT_NEW`). Флаг `autonomy=L1` и только read-only/песочница на этапе проверки. Зафиксировать дату, `git_sha`, фактический RTO и RPO по подтверждённым операциям в отчёте B5.
+
+### C4. Оффсайт-копия на ПК оператора — настроена и проверена (задача Планировщика `MoexVPSBackupPull`)
+
+По решению человека (26.12.2026) проверенные логические резервные копии автоматически сохраняются **дополнительно на его компьютере** в `C:\Users\Prolex\Backups\moex\`.
+
+**Что уже настроено и проверено:**
+- Скрипт `scripts/ops/pull_backups_to_windows.ps1` (копия в репозитории — источник для Git) размещён также **независимо от папки репозитория** по пути `C:\Users\Prolex\Backups\moex\pull_backups_to_windows.ps1`, чтобы задача работала даже если проект на рабочем столе переместят или удалят.
+- В Планировщике заданий Windows зарегистрирована задача **`MoexVPSBackupPull`** от текущего пользователя (без прав администратора): триггер каждые **2 часа** (`PT2H` в XML), включён **`StartWhenAvailable = true`** (если ПК был выключен/спал в назначенный час, скачивание выполнится сразу при включении ПК), работа от батареи разрешена, ограничение времени выполнения одной попытки — 20 минут, запуск скрыто (`-WindowStyle Hidden`).
+- Скрипт выбирает системный `C:\Windows\System32\OpenSSH\ssh.exe` (не MSYS `ssh` из Git, чтобы не зависеть от среды запуска), передаёт флаги `-n -T` (закрытый stdin из `/dev/null`, без TTY), `BatchMode=yes`, `IdentitiesOnly=yes`, `ConnectTimeout=15` и `ServerAliveInterval=10`/`CountMax=2`, а на сервере вызывает `sudo -n` (`--non-interactive`). Поэтому ни `ssh`, ни `sudo` никогда не ждут ввод с клавиатуры — при отсутствии ключа/прав задача мгновенно падает с кодом ошибки и пишет ошибку в журнал, а не висит вечно (первый тест без `-n` завис на `sudo` — зависший процесс был остановлен, фикс внесён и задача перепроверена).
+- Получение списка файлов идёт без шаблона `*` в командной строке сервера (`sudo -n ls -1 /opt/backups/moex/logical/` + локальный строгий regex `^moex_[0-9A-Za-z_]+\.dump$`), поэтому исключены проблемы квотирования и глоббинга.
+- Скачивание идёт во временное `.part` через прямой побайтовый `Process.StandardOutput.BaseStream.CopyTo(FileStream)` (**не через `>` или `Set-Content` — в Windows PowerShell 5.1 они перекодируют бинарный stdout в текст и портят дамп**). Затем локальные размер и **SHA-256** сравниваются с `stat`/`sha256sum` на сервере; только при полном совпадении делается `Move-Item` в имя `.dump`. Уже имеющийся локальный файл с таким же проверенным хешем пропускается; существующий локальный файл с другим хешем не перезаписывается молча (ошибка).
+- На ПК хранится до **`KeepLocal = 60`** дампов (~18 МБ суммарно; ротация удаляет только `moex_*.dump` старше 60-й позиции). На VPS хранится до `30` проверенных дампов — если ПК был выключен до месяца, при включении в пределах 30 дней все пропущенные дампы скачаются автоматически. Статус каждого прохода пишется в `C:\Users\Prolex\Backups\moex\last_pull_status.json` (`ok`, `checked_at`, `downloaded`, `already_present`, `verified_total_local`, `error`), история — в `pull_history.log`.
+- Фактическая проверка 26.12.2026: два запуска скрипта напрямую скачали файлы и сверили хеши; после этого реальный вызов задачи через планировщик (`schtasks /Run /TN MoexVPSBackupPull`) завершился **`LastTaskResult = 0`, `State = 3` (`TASK_STATE_READY`)**, `NextRunTime` проставлен, на ПК лежат 2 дампа размерами `299 095` и `302 306` байт (второй — снят **после** человеческого L2-теста, его цепочка аудита из `155` строк проверена на VPS до скачивания) с совпадающими SHA-256.
+
+**Как посмотреть статус автосохранения (PowerShell на ПК, по одной строке):**
+```powershell
+Get-Content "$env:USERPROFILE\Backups\moex\last_pull_status.json"
+Get-ScheduledTaskInfo -TaskName MoexVPSBackupPull | Format-List LastRunTime, LastTaskResult, NextRunTime
+Get-Content "$env:USERPROFILE\Backups\moex\pull_history.log" -Tail 5
+```
+Ручной запуск вне очереди: `Start-ScheduledTask -TaskName MoexVPSBackupPull` (или запуск самого `.ps1` из `Backups\moex`). Полное отключение автозадачи при желании: `Unregister-ScheduledTask -TaskName MoexVPSBackupPull -Confirm:$false` (сами файлы дампов при этом остаются в папке).
+
+**Как восстановить БД из дампа на ПК при полной потере VPS:**
+Каждый `.dump` — это полный сжатый логический дамп всей базы `moex` (формат custom `-Fc`), предварительно проверенный на сервере реальным `pg_restore` и проверкой цепочки аудита. Для восстановления на любой машине с PostgreSQL 16 создаётся новая пустая БД и выполняется штатный `pg_restore` в неё (НЕ поверх существующей рабочей БД), затем проверяются `alembic_version` и `verify_audit_chain`. Обязательно: после восстановления БД на новом сервере перед любыми торговыми действиями нужна первичная сверка с брокером (`PeriodicReconcileRunner` и `TInvestOrderRecovery` по B3/B5, режим `L1`, `autonomy` без авто-ордеров), потому что сделки у брокера после момента дампа должны быть сопоставлены и учтены до снятия блокировки (`L1` на этапе проверки, prod-токен не подключать). Для восстановления в **точный момент времени между дампами** (PITR) нужны физический базовый бэкап и WAL-архив с VPS (они лежат на VPS `/opt/backups/moex`).
+
+**Границы защиты, которые остаются:**
+1. Если ПК долго выключен и ВМ VPS полностью уничтожена, скачать свежие дампы с VPS будет неоткуда — на ПК останется последний скачанный дамп (актуальность на ПК гарантирована на момент последнего включения ПК при наличии интернета).
+2. PITR-архив WAL (gzip-сегменты) и физические plain-базы хранятся пока только на VPS (`/opt/backups/moex`). Если нужен ещё и второй независимый облачный контур PITR (на случай одновременной потери VPS и длительно выключенного ПК), добавляется синхронизация `/opt/backups/moex` в **Yandex Object Storage (S3)** через `rclone`/`aws s3 sync` по cron (например каждые 4 часа; `.tmp`-файлы исключаются, готовые сегменты `.gz` и каталоги завершённых бэкапов синхронизируются безопасно, так как пишутся атомарным переименованием). Ключи S3 хранятся только в root-only конфиге (`chmod 600`) вне Git — пока бакет и ключ S3 не выданы, эта опция не включена.

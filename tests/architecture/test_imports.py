@@ -100,6 +100,37 @@ def test_no_exec_or_eval_in_src() -> None:
                 )
 
 
+@pytest.mark.parametrize("pkg", ["strategies", "risk", "oms"])
+def test_domain_packages_have_no_uuid4_random_or_wall_clock(pkg: str) -> None:
+    pkg_dir = SRC / pkg
+    for py_file in pkg_dir.rglob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("uuid4", "now", "today")
+            ):
+                raise AssertionError(f"{py_file}: forbidden nondeterministic call {node.func.attr}")
+            if isinstance(node, ast.Name) and node.id in ("uuid4", "random"):
+                raise AssertionError(f"{py_file}: forbidden identifier {node.id}")
+
+
+def test_backtest_entrypoint_registers_trial_and_has_no_manual_n_trials() -> None:
+    runner_path = SRC / "backtest" / "runner.py"
+    text = runner_path.read_text(encoding="utf-8")
+    assert "run_registered_experiment" in text
+    tree = ast.parse(text)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith(
+            "_"
+        ):
+            names = [
+                arg.arg for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+            ]
+            assert "n_trials" not in names
+
+
 def test_risk_decision_and_signal_public_api() -> None:
     from moex_agent.core.signal import Signal
 

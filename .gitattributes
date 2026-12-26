@@ -6,4 +6,5 @@
 *.sh text eol=lf
 *.sql text eol=lf
 *.ini text eol=lf
+.env.example text eol=lf
 Dockerfile text eol=lf

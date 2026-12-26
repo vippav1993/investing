@@ -61,7 +61,9 @@ def main() -> None:
         raise SystemExit(f"{args.path} already exists; pass --force to regenerate secrets.")
 
     args.path.write_text(
-        "\n".join(build_env_lines(reuse_db_passwords=args.reuse_db_passwords)), encoding="utf-8"
+        "\n".join(build_env_lines(reuse_db_passwords=args.reuse_db_passwords)),
+        encoding="utf-8",
+        newline="\n",
     )
     with suppress(OSError):
         args.path.chmod(0o600)

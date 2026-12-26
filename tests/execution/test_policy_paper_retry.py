@@ -18,7 +18,7 @@ from moex_agent.core.enums import (
     SessionProfileName,
     TimeInForceKind,
 )
-from moex_agent.core.messages import FillEvent, OrderIntent
+from moex_agent.core.messages import FillEvent, OrderIntent, QuoteEvent
 from moex_agent.execution.paper import PaperExecutionAdapter, PaperOrderNotFoundError
 from moex_agent.execution.policy import (
     TINVEST_ORDER_TYPE_NAME,
@@ -290,9 +290,28 @@ def _mk_fill(order_uuid: UUID, trade_id: str, lots: int, price: str = "300") -> 
     )
 
 
+def _quote_for_paper() -> QuoteEvent:
+    return QuoteEvent(
+        instrument_uid="uid-paper-1",
+        ticker="SBER",
+        class_code="TQBR",
+        bid_price=Decimal("99"),
+        ask_price=Decimal("100"),
+        trading_status="SECURITY_TRADING_STATUS_NORMAL_TRADING",
+        session_profile=SessionProfileName.MAIN,
+        recv_ts=T0,
+        mono_ns=1,
+        stream_id="paper-test",
+        trace_id="paper-test-quote",
+    )
+
+
 def test_paper_adapter_isolation_and_order_lifecycle() -> None:
-    with pytest.raises(ValueError, match="Phase 1"):
-        PaperExecutionAdapter(quote_matching_enabled=True)
+    adapter_with_matching = PaperExecutionAdapter(quote_matching_enabled=True)
+    with pytest.raises(ValueError, match="No paper matching context"):
+        asyncio.run(
+            adapter_with_matching.on_quote(_quote_for_paper(), settlement_date=date(2026, 12, 25))
+        )
 
     adapter = PaperExecutionAdapter()
 

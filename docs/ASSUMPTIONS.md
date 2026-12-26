@@ -66,8 +66,13 @@
 - Налоги: конкретные ставки НДФЛ/льгот/ИИС-3 не хардкодятся в коде. Ссылка на НК РФ ч. 2 проверена:
   <https://www.consultant.ru/document/cons_doc_LAW_28165/> (HTTP 200, заголовок «Налоговый кодекс Российской
   Федерации часть 2», verified 2026-12-24) и сайт ФНС <https://www.nalog.gov.ru/> (HTTP 200, verified 2026-12-24).
-  При включении налогового движка в Фазе 1 значения ставок записываются в конфиг с `verified_at` и ссылкой на
-  конкретную статью НК РФ (`TODO(VERIFY_TAX)`).
+  Обновление 2026-12-25 (закрытие `TODO(VERIFY_TAX)` — ADR-0013): ставки, пороги, правила FIFO/переноса убытков, ЛДВ и
+  ИИС/ИИС-3 вынесены в версионированный `config/tax_rules.yaml` (`version: 1`, `verified_at: 2026-12-25`, `law_ref` и
+  URL источников по статьям НК РФ внутри YAML). Верифицированы по тексту закона: шкала п. 1.1 ст. 224 (2025–2026: 13%
+  до 2,4 млн ₽, далее 15%) и шкала с `2027-01-01` по принятому ФЗ от 30.11.2026 № 363-ФЗ (13/15/18/20/22% с порогами
+  2,4/5/20/50 млн ₽); нерезиденты 30% ЦБ и 15% дивиденды российских организаций; ЛДВ строго `> 3` лет с лимитом
+  `Кцб * 3 000 000 ₽` и запретом после ИИС; сроки ИИС-3 по годам открытия (5…10 лет) и лимиты 400 000 ₽ взноса / 30 млн ₽
+  совокупного дохода. Годы до 2025 без верифицированной шкалы отклоняются fail-closed (`TAX_SCHEDULE_NOT_VERIFIED_FOR_YEAR`).
 
 ## 4. Календарь, сессии и режимные факты Мосбиржи (проверены 2026-12-24 на moex.com)
 
@@ -108,21 +113,69 @@
 |---|---|---|
 | 1. `TARIFF_PROFILE` (тариф для модели издержек до чтения `GetInfo.tariff`) | Консервативный `INVESTOR` (`0,3%` сделки, `0 ₽/мес`, `min_rub` до сверки PDF) | Смена на реальный `TRADER` (`0,05%`, `390 ₽` в активный месяц) или `PREMIUM` меняет чистые доходности сигналов, Sharpe и квант-гейт при высоком обороте; учитываются также пороги бесплатной абонплаты. Не снижает риск-лимиты. |
 | 2. `UNIVERSE_TOP_N_METHOD` (как выбирать 40 бумаг из состава IMOEX, если их 44) | Топ-40 по весу `weight` из ISS `analytics` на дату состава (сортировка устойчивая с тай-брейком по `ticker`), `class_code=TQBR` (проверка справочником) | Смена на ADTV-20d меняет ликвидность портфеля и концентрацию в крупных капитализациях; при смене требуется пересчёт валидации (новый `n_trials` семейства универсума). |
-| 3. `CASH_YIELD_SOURCE` (доходность свободного кэша для NAV и бенчмарка «денежный рынок») | RUSFAR (денежный рынок MOEX, ISS RUSFAR — точное поле ставки `TODO(VERIFY_DATA)` до Фазы 1) с haircut `0` б.п. в конфиге; бенчмарки — **MCFTR И денежный рынок** | Изменение haircut/источника на ставку ЦБ меняет доходность кэшевой подушки (`min_free_cash=20%`) и пороговую планку бенчмарка денежного рынка; альфа стратегии оценивается поверх этого бенчмарка и с единой rf для Sharpe. |
-| 4. `RISK_FREE_RATE_FOR_SHARPE` (единая ставка для Sharpe на IS и OOS) | Фиксированная годовая безрисковая ставка из конфига на окно валидации, зафиксированная до старта с `verified_at` (одна и та же на IS и OOS) | Изменение ставки смещает численность Sharpe/PSR/DSR одинаково для сравниваемых вариантов; смена после старта запрещена без перезапуска с новым `n_trials`. |
-| 5. `STRESS_STOPLOSS_DISTANCE` (как задавать `invalidation_price`/`stop_distance` для baseline swing) | Множитель ATR (параметр гипотезы, фиксируется в тексте гипотезы до перебора; дефолтный старт `2 * ATR(14)` на дневных total-return рядах с пересчётом стопа в сырые цены по `price_adjustments` — параметр `ATR_STOP_MULT=2.0`) | Меняет `qty_lots = floor(risk_budget_rub / stop_distance / lot_price)` и частоту инвалидаций; любое изменение множителя — это новый триал в `experiment_trials` с ростом `n_trials`, не «бесплатная настройка». |
+| 3. `CASH_YIELD_SOURCE` (доходность свободного кэша для NAV и бенчмарка «денежный рынок») | RUSFAR (денежный рынок MOEX, ISS RUSFAR — поле подтверждено 2026-12-25: исторический ряд `history.CLOSE` (`SECID=RUSFAR`, `BOARDID=MMIX`), текущее — `marketdata.CURRENTVALUE` на `MMIX`) в `%` годовых (`unit='PERCENT_ANNUAL'`, `macro_observations.series_code='RUSFAR'`) с haircut `0` б.п.; реализован расчёт `data/benchmarks.py::rusfar_cash_yield` (PIT-ставка на каждый календарный день окна, ACT/365; при пропуске хотя бы одного дня `available=False`, `yield_rub=None`). В портфеле `/portfolio` выводится `cash_yield_rusfar_rub` как **справочный бенчмарк** с `included_in_cash_ledger=False` (никогда не проводка кассы и не прибавляется к NAV — реальный доход кэша брокера приходит только реальными проводками `cash_ledger`); бенчмарки — **MCFTR И денежный рынок** | Изменение haircut/источника на ставку ЦБ меняет доходность кэшевой подушки (`min_free_cash=20%`) и пороговую планку бенчмарка денежного рынка; альфа стратегии оценивается поверх этого бенчмарка и с единой rf для Sharpe. |
+| 4. `RISK_FREE_RATE_FOR_SHARPE` (единая ставка для Sharpe) | В портфеле для дневного unitized NAV задаётся `risk_free_rate_annual` в `config/paper_acceptance.yaml` (зафиксировано `"0"` годовых, файл `version: 1` с `verified_at`, правила и окна минимальной длины ряда там же); в валидационном раннере IS/OOS используется неаннуализированный `sharpe_ratio` с явным `risk_free_per_period = 0` (конвенция `backtest/runner.py`, подписана в отчёте) | Изменение ставки смещает численность Sharpe/PSR/DSR одинаково для сравниваемых вариантов; смена после старта окна запрещена без ADR и перезапуска с новым `n_trials` и новым окном paper. |
+| 5. `STRESS_STOPLOSS_DISTANCE` (как задавать `invalidation_price`/`stop_distance` для baseline swing) | Множитель ATR (дефолт `2 * ATR(14)` на дневных total-return OHLC с пересчётом стопа в сырые цены — параметр `ATR_STOP_MULT=2.0`; гипотеза зафиксирована в `strategies/baseline.py`) | Размерность сайзинга: `qty_lots = floor(risk_budget_rub / (stop_distance_rub_per_share * lot_size))`, затем ограничение капами риска, notional/ticker/sector, свободного кэша, gross и участия в объёме. Любое изменение множителя — новый триал в `experiment_trials` с ростом `n_trials`. |
 | 6. `FUNDS_SUFFICIENCY_THRESHOLD` (порог достаточности средств для маржинального запаса §7.5) | `broker_force_close_sufficiency_ratio = null` (fail-closed: маржинальные покупки запрещены, `gross_leverage<=1.0`, `confirm_margin_trade=false`) | После верификации шкалы `GetMarginAttributes.funds_sufficiency_level` и порогов брокера по <https://www.tbank.ru/invest/help/brokerage/account/margin/about/> человек фиксирует порог в ADR; до этого система сознательно не торгует с плечом даже при включённой у брокера марже. |
 | 7. `BROKER_AUX_SIGNAL_FEEDS` (внешние сигналы/прогнозы брокера `SignalService`, `GetConsensusForecasts`, `GetInsiderDeals` в информационное поле) | Читать в режиме read-only аналитики и накопления истории (`available_ts=ingested_ts` или `disclosure_date` для инсайдерских сделок); **не** использовать для прямой генерации ордеров и **не** использовать в ретроспективном бэктесте до накопленной истории (нет исторических снимков без look-ahead) | Включение их как входных фич накопленного периода возможно только после накопления живой PIT-истории или получения лицензированной истории с датами публикации; включается отдельным ADR Фазы 2 с квант-гейтом победы над baseline. |
 
-## 6. Особенности локального окружения сборки (подтверждены запусками)
+## 6. Прямое указание человека про будущий пользовательский интерфейс (2026-12-25)
+
+Человек поручил продолжить реализацию ТЗ и дополнительно поставил требование: в дальнейшем необходимо создать
+визуальную страницу с **двумя визуальными блоками** — «Визуальные сигналы» и «Реестр с аналитикой сделок».
+Это обязательный продуктовый контур, не заменяющий Telegram L1/L2 и не добавляющий кнопки торговли на страницу.
+Полная спецификация двух блоков, их источников, инвариантов PnL и приёмочных проверок зафиксирована в
+[`UI_REQUIREMENTS.md`](UI_REQUIREMENTS.md). Интерфейс не реализуется на демонстрационных данных и не выдаётся за
+часть завершённой Фазы 1.
+
+Обновление 2026-12-25: реализованы **серверный read-only контур данных и первая версия самой страницы по адресу
+`/dashboard`** с двумя блоками — «Визуальные сигналы» и «Реестр с аналитикой сделок». Работают 7 защищённых
+`GET`-маршрутов `/internal/v1/analytics/...` (реестр сигналов и сквозная цепочка, логические FIFO-сделки и детализация
+fills, серия raw/`TOTAL_RETURN` с индикаторами baseline, контекст kill-switch/reconcile/свежести, портфельная касса и
+критерий `CODE_READY_WAITING_LIVE_TIME`), агрегация на сервере в снапшоте `REPEATABLE READ READ ONLY` с серверным
+`as_of`. Страница только для чтения, без демо-подмены данных и без торговых кнопок, с вводом `X-API-Key` на странице
+(`sessionStorage`) и строгим CSP. Правила зафиксированы в
+[ADR-0011](adr/0011-readonly-analytics-registry-and-server-aggregation.md). Добавлены доменный Outcome Engine
+(`analytics/outcomes.py`, расчёт append-only `signal_outcomes` только после `horizon_end` по PIT-барам), paper-сессия
+на PostgreSQL через настоящие EMS/WAL/L2/леджер (`execution/paper_session.py`, `execution/paper_db.py`) и CLI
+`scripts/run_paper_replay.py` для воспроизводимого наполнения выделенного счёта — правила в
+[ADR-0012](adr/0012-outcome-engine-and-postgres-paper-session.md). Проверена неизменённым DoD на живом
+PostgreSQL 16.15 и браузерными прогонами в headless Chrome (актуальные точные счётчики финального DoD и браузерной
+проверки после пакетов ADR-0013…0015 — в `KNOWN_LIMITATIONS.md` и `README.md`; базис до этих пакетов был 380 passed и
+16/16 браузерных сценариев).
+
+Обновление 2026-12-25 (пакеты ADR-0013, ADR-0014 и ADR-0015): в `/portfolio` и на странице `/dashboard` теперь работают
+дневной unitized NAV с точной юнитизацией внешних потоков, `maxdd_unit_nav`/`sharpe_unit_nav` по полному ряду с порогами
+из `config/paper_acceptance.yaml` (`None` с причиной при неполном/коротком ряде), бенчмарк MCFTR (в портфеле и в исходах
+`signal_outcomes.benchmark_mcftr_return_bps`), справочный доход кэша RUSFAR и расчёт TCA с заранее заданным порогом
+`tca_max_mean_abs_deviation_bps` в `paper_acceptance.yaml` (`tca_complete=False` и `tca_within_threshold=null` при
+неполном PIT-покрытии). В `/context` подключена персистентная телеметрия из `audit_log` (`event_type='runtime_health_snapshot'`):
+пороги свежести в `PostgresAnalyticsService` — `telemetry_stale_after_seconds=30` и `telemetry_max_quote_age_ms=1000` мс;
+`healthy_confirmed=True` и зелёный бейдж выставляются только на свежем снапшоте при `NORMAL` kill-switch, нуле нерешённых
+инцидентов, подтверждённой чистой сверке, наличии бара, `orderbook_consistent=True`, статусе `READY` и свежей котировке;
+устаревший снапшот даёт `DATA_PRESENT_TELEMETRY_STALE` и `null` в живых полях. Параметры воспроизводимости данных:
+`risk_free_rate_annual="0"`, окна ADV/sigma 20 дневных `1d` баров, `model_impact_y="1.0"`, `model_liquidity_haircut="0.5"`,
+тариф модели `INVESTOR` `0.003` (`verified_at: 2026-12-24`), `haircut_bps` RUSFAR = `0` (в коде `rusfar_cash_yield` параметр
+по умолчанию `Decimal("0")`, в портфеле `rusfar_haircut_bps = Decimal("0")`). Налоги НК РФ считаются движком
+`execution/taxes.py` по `config/tax_rules.yaml` отдельно от строк реестра (внутри строк циклов `/trades` налоги/дивиденды
+по-прежнему не вычитаются — `net_pnl_scope` подписан явно; при не-`TRADE` проводках в `position_ledger` реестр остаётся
+fail-closed `NON_TRADE_POSITION_POSTINGS_UNSUPPORTED`).
+
+## 7. Особенности локального окружения сборки (подтверждены запусками)
 
 - На хосте корпоративная TLS-инспекция: корневой сертификат `CN=RU KMZ Proxy Root, O=KMZ, OU=UB, S=Moscow, C=RU`
   (SHA-1 thumbprint `EFD954F9AF9B0F22AA12C50B01D67F24ACA57B0E`) присутствует в доверенном хранилище Windows
   `LocalMachine\Root` (проверено через .NET `X509Chain`). Публичный сертификат (не секрет, без закрытого ключа)
   сохранён в `infra/certs/corporate-root-EFD954F9AF9B0F22.crt` и встроен в Docker-образ через
-  `update-ca-certificates` с `SSL_CERT_FILE`, `PIP_CERT` и `UV_SYSTEM_CERTS=1` / `UV_TLS_CA_STORE=system`
-  (для `uv 0.14.0` — старый `UV_NATIVE_TLS` в `uv 0.14` уже не действует). **Проверка TLS остаётся включённой**
-  (`CERT_REQUIRED`, без `--trusted-host` и без `verify=False`). Скрипт воспроизведения `scripts/export_corporate_ca.ps1`
-  запущен и проверен на идемпотентность (идентичный SHA-256 файла).
-- На Windows-хосте `curl` schannel требовал `--ssl-no-revoke` для ручных curl-проверок; Python `urllib` и
-  контейнерный OpenSSL с корневым CA работают с полной проверкой. В коде Python нет `verify=False`.
+  `update-ca-certificates` с `SSL_CERT_FILE`, `PIP_CERT` и `UV_SYSTEM_CERTS=1` / `UV_TLS_CA_STORE=system`.
+  Уточнение по фактическим прогонам `uv 0.14.0` на этой Windows-машине (2026-12-25, установка `pyarrow`/`duckdb`):
+  комбинация `UV_SYSTEM_CERTS=1` + `SSL_CERT_FILE` на один корневой `.crt` давала `invalid peer certificate: UnknownIssuer`
+  в rustls (цепочка с промежуточными сертификатами корпоративного прокси не собиралась из одного корневого файла), тогда как
+  `UV_NATIVE_TLS=1` (переключение `uv` на системный нативный TLS-стек Schannel Windows с хранилищем `LocalMachine\Root`)
+  успешно выполнил и `uv lock`, и `uv pip install pyarrow duckdb` с **полной проверкой сертификатов**.
+  **Проверка TLS остаётся включённой везде** (`CERT_REQUIRED`, без `--trusted-host` и без `verify=False`). Скрипт
+  воспроизведения `scripts/export_corporate_ca.ps1` запущен и проверен на идемпотентность (идентичный SHA-256 файла).
+- На Windows-хосте `curl` schannel требовал `--ssl-no-revoke` для ручных curl-проверок (корпоративные CRL/OCSP не
+  доступны напрямую); Python `urllib` и контейнерный OpenSSL с корневым CA работают с полной проверкой. В коде Python нет
+  `verify=False`.
+- **Живой ISS MOEX (`iss.moex.com`) и T-Invest Sandbox на этом хосте используют цепочку НУЦ Минцифры (`Russian Trusted Root CA` → `Russian Trusted Sub CA`)**: у системного Schannel этого ПК нет корня НУЦ в хранилище Root (`SEC_E_UNTRUSTED_ROOT (0x80090325)` / `WINDOWS_CHAIN_BUILD_OK=False`), а встроенный `roots.pem` gRPC его тоже не содержит (`CERTIFICATE_VERIFY_FAILED: self signed certificate in certificate chain`). Проверка TLS **не отключалась** (`verify=False` / `-k` / `insecure_channel` не применялись). Вместо этого корень НУЦ РФ закреплён в коде по SHA-256 отпечатку (`RUSSIAN_TRUSTED_ROOT_SHA256 = D26D2D0231B7C39F92CC738512BA54103519E4405D68B5BD703E9788CA8ECF31`, SHA-1 `8FF915CCAB7BC16F8C5C8099D53E0E115B3AEC2F`, сверен по независимым публичным источникам и с живой цепочкой) и добавляется к системным корням ОС только после проверки пина (`pinned_root_certificate_pem` / `default_grpc_root_certificates` в `brokers/tinvest/transport.py`; PEM в `infra/certs/russian-trusted-root-ca.crt`). Для `httpx`/ISS передаётся `ssl.SSLContext` (`create_default_context()` + `load_default_certs` + `load_verify_locations(cadata=<проверенный PEM>)` с `CERT_REQUIRED` и `check_hostname=True`). С этим набором корней живой `https://iss.moex.com/iss/engines/stock/calendars.json` вернул HTTP 200 с полной проверкой цепочки и имени хоста, а `GrpcAioTransport` к `sandbox-invest-public-api.tbank.ru:443` успешно выполнил реальные RPC (`GetSandboxAccounts`, `OpenSandboxAccount`, `SandboxPayIn`, `PostSandboxOrder`, `CancelSandboxOrder` — см. ADR-0016).

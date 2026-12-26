@@ -72,13 +72,17 @@ def normalize_domain(domain: str) -> str:
     return domain.strip().lower().lstrip(".").rstrip(".")
 
 
-def validate_external_url(
+def validate_and_resolve_public_ips(
     url: str,
     allowed_domains: Collection[str],
     *,
     resolver: Resolver | None = None,
-) -> str:
-    """Validate scheme, userinfo, domain whitelist and EVERY resolved IP against SSRF ranges."""
+) -> tuple[str, list[str]]:
+    """Run full SSRF/whitelist validation and return the URL plus the exact validated IPs from ONE DNS lookup.
+
+    Returning the validated IP list from the same resolver call avoids a TOCTOU second lookup before
+    the transport pins its TCP socket (ADR-0007 DNS rebinding requirement).
+    """
     if len(url) > 2048:
         raise SecurityGuardError("URL_TOO_LONG", "URL exceeds 2048 characters")
     parsed = urlsplit(url)
@@ -104,15 +108,25 @@ def validate_external_url(
         raise SecurityGuardError("DOMAIN_NOT_WHITELISTED", f"Host {host} not in whitelist")
 
     raw_ips = resolver(host) if resolver is not None else _default_resolver(host)
-    ips = list(raw_ips)
+    ips = [str(ip_str) for ip_str in raw_ips]
     if not ips:
         raise SecurityGuardError("DNS_NO_ADDRESSES", f"No IP addresses resolved for {host}")
     for ip_str in ips:
-        if _ip_is_forbidden(str(ip_str)):
+        if _ip_is_forbidden(ip_str):
             raise SecurityGuardError(
                 "SSRF_PRIVATE_OR_SPECIAL_IP", f"Host {host} resolves to forbidden IP {ip_str}"
             )
-    return url
+    return url, ips
+
+
+def validate_external_url(
+    url: str,
+    allowed_domains: Collection[str],
+    *,
+    resolver: Resolver | None = None,
+) -> str:
+    """Validate scheme, userinfo, domain whitelist and EVERY resolved IP against SSRF ranges."""
+    return validate_and_resolve_public_ips(url, allowed_domains, resolver=resolver)[0]
 
 
 def validate_redirect_chain(

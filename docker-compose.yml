@@ -61,6 +61,10 @@ services:
       API_TOKEN: ${API_TOKEN:?API_TOKEN must be set (run scripts/init_env.py)}
       DEDICATED_ACCOUNT: "true"
       BROKER: T_INVEST
+      TINVEST_SANDBOX_TOKEN: ${TINVEST_SANDBOX_TOKEN:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_L2_ALLOWED_USER_IDS: ${TELEGRAM_L2_ALLOWED_USER_IDS:-}
+      TELEGRAM_L2_ALLOWED_CHAT_IDS: ${TELEGRAM_L2_ALLOWED_CHAT_IDS:-}
     depends_on:
       migrate:
         condition: service_completed_successfully

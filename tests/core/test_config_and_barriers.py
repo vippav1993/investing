@@ -87,8 +87,8 @@ def test_feature_flags_algapack_gate() -> None:
     ok = FeatureFlags(tick_ofi_enabled=True, algopack_subscription_confirmed=True)
     assert ok.tick_ofi_permitted() is True
     assert ok.l2_queue_features_enabled is False
-    with pytest.raises(ValidationError):
-        FeatureFlags(paper_quote_matching_enabled=True)
+    assert FeatureFlags().paper_quote_matching_enabled is False
+    assert FeatureFlags(paper_quote_matching_enabled=True).paper_quote_matching_enabled is True
     with pytest.raises(ValidationError):
         FeatureFlags(ml_models_enabled=True)
 
@@ -198,3 +198,44 @@ def test_barrier_cases_live() -> None:
 def test_iis3_partial_withdrawal_blocked_after_kill_switch() -> None:
     assert partial_cash_withdrawal_allowed_after_kill_switch(AccountKind.BROKERAGE) is True
     assert partial_cash_withdrawal_allowed_after_kill_switch(AccountKind.IIS3) is False
+
+
+def test_dotenv_compose_keys_ignored_but_validation_and_forbid_preserved(
+    tmp_path: Any,
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "POSTGRES_DB=moex",
+                "POSTGRES_USER=moex_owner",
+                "POSTGRES_PASSWORD=compose-pg-secret",
+                "APP_DB_PASSWORD=compose-app-secret",
+                "DB_PORT=5432",
+                "API_PORT=8000",
+                "APP_DB_USER=moex_app",
+                "DATABASE_URL=postgresql+psycopg://moex_owner:pw12345678@127.0.0.1:5432/moex",
+                "API_TOKEN=token-from-dotenv-123456789",
+                "TRADING_ENV=paper",
+                "EVENING_SESSION_ENABLED=false",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    s = Settings(_env_file=str(env_file))
+    assert s.trading_env == TradingEnv.PAPER and s.database_url is not None
+    assert s.api_token.get_secret_value() == "token-from-dotenv-123456789"
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=str(env_file), unknown_setting="x")
+
+    env_bad = tmp_path / ".env.bad"
+    env_bad.write_text(
+        env_file.read_text(encoding="utf-8").replace(
+            "EVENING_SESSION_ENABLED=false", "EVENING_SESSION_ENABLED=true"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError):
+        Settings(_env_file=str(env_bad))

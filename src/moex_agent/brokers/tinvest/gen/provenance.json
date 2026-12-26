@@ -1,0 +1,53 @@
+{
+  "files": [
+    "common_pb2.py",
+    "common_pb2.pyi",
+    "common_pb2_grpc.py",
+    "field_behavior_pb2.py",
+    "field_behavior_pb2.pyi",
+    "instruments_pb2.py",
+    "instruments_pb2.pyi",
+    "instruments_pb2_grpc.py",
+    "marketdata_pb2.py",
+    "marketdata_pb2.pyi",
+    "marketdata_pb2_grpc.py",
+    "operations_pb2.py",
+    "operations_pb2.pyi",
+    "operations_pb2_grpc.py",
+    "orders_pb2.py",
+    "orders_pb2.pyi",
+    "orders_pb2_grpc.py",
+    "sandbox_pb2.py",
+    "sandbox_pb2.pyi",
+    "sandbox_pb2_grpc.py",
+    "signals_pb2.py",
+    "signals_pb2.pyi",
+    "signals_pb2_grpc.py",
+    "stoporders_pb2.py",
+    "stoporders_pb2.pyi",
+    "stoporders_pb2_grpc.py",
+    "users_pb2.py",
+    "users_pb2.pyi",
+    "users_pb2_grpc.py"
+  ],
+  "googleapis_field_behavior_commit": "a6f4580d494b12461aa1b9190cac8eefe8a3fd22",
+  "grpcio_tools_version": "1.81.2",
+  "investapi": {
+    "commit_date": "2025-11-07T10:15:50Z",
+    "commit_sha": "3eaf23a25f598fe483c913184acdbd9132bc68d2",
+    "files": [
+      "common.proto",
+      "instruments.proto",
+      "marketdata.proto",
+      "operations.proto",
+      "orders.proto",
+      "sandbox.proto",
+      "signals.proto",
+      "stoporders.proto",
+      "users.proto"
+    ],
+    "path": "src/docs/contracts/",
+    "repo": "https://github.com/RussianInvestments/investAPI",
+    "verified_at": "2026-12-24"
+  }
+}

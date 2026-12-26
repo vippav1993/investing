@@ -3,13 +3,27 @@
 # Fragment after '#' is never sent in HTTP requests or server access logs and is removed by JS immediately.
 param(
     [int]$Port = 18080,
-    [string]$VpsHost = "153.51.182.250",
+    [string]$VpsHost = "",
     [string]$SshUser = "yc-user",
     [string]$SshKey = (Join-Path $env:USERPROFILE ".ssh\yandex_key"),
     [switch]$NoBrowser
 )
 
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($VpsHost)) {
+    $VpsHost = "153.51.182.250"
+    $ipFile = Join-Path ([Environment]::GetFolderPath("Desktop")) "MOEX_VPS_IP.txt"
+    if (Test-Path $ipFile) {
+        foreach ($rawLine in Get-Content $ipFile -Encoding UTF8) {
+            $ln = $rawLine.Trim()
+            if ($ln.Length -gt 0 -and -not $ln.StartsWith("#")) {
+                $VpsHost = $ln
+                break
+            }
+        }
+    }
+}
 
 function Write-Step([string]$msg) {
     Write-Host $msg -ForegroundColor Cyan

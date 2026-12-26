@@ -4,7 +4,8 @@
 #   2) build daily paper report (JSON + Markdown) for report day in Europe/Moscow + Telegram digest
 #      REPORT_DATE_MODE=today (default, post-close main-session digest) | yesterday (full closed calendar day)
 #      REPORT_DATE=YYYY-MM-DD overrides both when explicitly set
-#   3) run deterministic scenario rubric v2 (idempotent per MSK date and ticker)
+#   3) deterministic rubric v2 — DISABLED BY DEFAULT (user decision: scenarios/decisions by Kimi only).
+#      Set RUN_DETERMINISTIC_RUBRIC=1 explicitly to opt back in.
 #   4) weekly scenario review «Что работает сейчас» in Markdown on Fridays (Europe/Moscow) or when FORCE_WEEKLY_REPORT=1
 set -uo pipefail
 
@@ -23,6 +24,7 @@ set +a
 SEND_DAILY_TELEGRAM="${SEND_DAILY_TELEGRAM:-1}"
 REPORT_DATE_MODE="${REPORT_DATE_MODE:-today}"
 FORCE_WEEKLY_REPORT="${FORCE_WEEKLY_REPORT:-0}"
+RUN_DETERMINISTIC_RUBRIC="${RUN_DETERMINISTIC_RUBRIC:-0}"
 
 if [ -n "${REPORT_DATE:-}" ]; then
   REPORT_DAY="$REPORT_DATE"
@@ -56,10 +58,14 @@ for AID in $PAPER_REPORT_ACCOUNT_IDS; do
   fi
 done
 
-echo "=== [$(date -u +%FT%TZ)] step 3/4: deterministic scenario rubric ==="
-if ! docker compose run --rm --no-deps -T app python scripts/run_scenario_journal.py --mode rubric --tickers "$RUBRIC_TICKERS" --limit "$RUBRIC_LIMIT" < /dev/null; then
-  echo "STEP 3 FAILED (scenario rubric)" >&2
-  RC_ALL=1
+echo "=== [$(date -u +%FT%TZ)] step 3/4: scenario rubric check (RUN_DETERMINISTIC_RUBRIC=$RUN_DETERMINISTIC_RUBRIC) ==="
+if [ "$RUN_DETERMINISTIC_RUBRIC" = "1" ]; then
+  if ! docker compose run --rm --no-deps -T app python scripts/run_scenario_journal.py --mode rubric --tickers "$RUBRIC_TICKERS" --limit "$RUBRIC_LIMIT" < /dev/null; then
+    echo "STEP 3 FAILED (scenario rubric)" >&2
+    RC_ALL=1
+  fi
+else
+  echo "step 3/4 skipped: automatic rubric decisions are disabled — Decision Track uses Kimi decisions only (set RUN_DETERMINISTIC_RUBRIC=1 to override)"
 fi
 
 DAY_MSK_ISO="$(TZ=Europe/Moscow date +%F)"

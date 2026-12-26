@@ -565,6 +565,33 @@ def test_periodic_reconcile_and_health_telemetry_in_context(
     ctx0 = asyncio.run(svc.get_context())
     assert ctx0["reconcile"]["reconcile_confirmed_clean"] is True
     assert ctx0["health"]["healthy_confirmed"] is False  # no telemetry snapshot yet
+    avail = ctx0["available_accounts"]
+    assert isinstance(avail, list) and any(a["account_id"] == account_id for a in avail)
+    row_rt = next(a for a in avail if a["account_id"] == account_id)
+    assert row_rt["fills_count"] == 0 and isinstance(row_rt["label_ru"], str) and row_rt["label_ru"]
+    assert len({a["account_id"] for a in avail}) == len(avail)
+
+    from moex_agent.analytics.service import _build_available_accounts
+
+    now_d = datetime.now(UTC)
+    demo_rows = [
+        {
+            "account_id": "76ad9f6c-1111-2222-3333-444444444444",
+            "fills_count": 2,
+            "last_trade_ts": now_d,
+        },
+        {"account_id": "ACC-PAPER-ISS-VPS-LKOH-1", "fills_count": 10, "last_trade_ts": now_d},
+        {
+            "account_id": "50cf639d-5e4a-4fa5-8558-50a57f4f82b5",
+            "fills_count": 0,
+            "last_trade_ts": None,
+        },
+    ]
+    built = _build_available_accounts(demo_rows, ["50cf639d-5e4a-4fa5-8558-50a57f4f82b5"])
+    assert [b["kind"] for b in built] == ["WINDOW", "ISS_REPLAY", "SANDBOX_OTHER"]
+    assert "основное" in built[0]["label_ru"] and built[0]["fills_count"] == 0
+    assert "LKOH-1" in built[1]["label_ru"] and "10" in built[1]["label_ru"]
+    assert built[2]["last_trade_day_msk"] is not None
 
     # Clean reconcile + fresh bar + fresh healthy telemetry -> health.status == OK and healthy_confirmed True.
     now = datetime.now(UTC)

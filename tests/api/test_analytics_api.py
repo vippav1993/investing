@@ -235,9 +235,15 @@ def test_dashboard_static_routes_csp_and_no_secrets_or_unsafe_dom() -> None:
             assert must_text in html
         assert "sessionStorage" in js and '"X-API-Key"' in js
         assert "credentials" in js and '"omit"' in js
-        for new_id in ("limit-economics-box", "btn-weekly-md-download", "weekly-report-md"):
+        for new_id in (
+            "limit-economics-box",
+            "btn-weekly-md-download",
+            "weekly-report-md",
+            "account-select",
+        ):
             assert f'id="{new_id}"' in html
         assert "weekly_report_markdown" in js and "renderLimitEconomics" in js
+        assert "renderAccountOptions" in js and "available_accounts" in js
 
         for bad_path in ("/dashboard/other.js", "/dashboard/static/main.py"):
             assert client.get(bad_path).status_code == 404
@@ -258,7 +264,17 @@ def test_new_analytics_endpoints_passthrough_and_error_mapping(
         return {"items": [], "count": 0, "trading_env": "paper"}
 
     async def fake_context() -> dict[str, Any]:
-        return {"trading_env": "paper", "live_trading_enabled": False}
+        return {
+            "trading_env": "paper",
+            "live_trading_enabled": False,
+            "available_accounts": [
+                {
+                    "account_id": "50cf639d-test",
+                    "label_ru": "Paper-окно Sandbox (основное, сделок: 0)",
+                    "fills_count": 0,
+                }
+            ],
+        }
 
     async def fake_portfolio(**kwargs: Any) -> dict[str, Any]:
         assert kwargs["account_id"] == "ACC-P"
@@ -284,6 +300,8 @@ def test_new_analytics_endpoints_passthrough_and_error_mapping(
 
         r_ctx = client.get("/internal/v1/analytics/context", headers=headers)
         assert r_ctx.status_code == 200 and r_ctx.json()["trading_env"] == "paper"
+        assert r_ctx.json()["available_accounts"][0]["account_id"] == "50cf639d-test"
+        assert r_ctx.json()["available_accounts"][0]["fills_count"] == 0
 
         r_pf = client.get("/internal/v1/analytics/portfolio?account_id=ACC-P", headers=headers)
         assert r_pf.status_code == 200
@@ -317,7 +335,7 @@ def test_dashboard_static_files_packaged_in_wheel_config() -> None:
 def test_daily_report_and_scenarios_routes_passthrough(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from datetime import date
+    from datetime import UTC, date, datetime
 
     import moex_agent.api.main as api_main
 
@@ -368,7 +386,7 @@ def test_daily_report_and_scenarios_routes_passthrough(
             "/internal/v1/analytics/daily-report?account_id=ACC1&timezone=UTC", headers=headers
         )
         assert r_default.status_code == 200
-        assert captured["report_date"] == date.today()
+        assert captured["report_date"] == datetime.now(UTC).date()
 
         rs = client.get("/internal/v1/analytics/scenarios?limit=25", headers=headers)
         assert rs.status_code == 200

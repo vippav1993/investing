@@ -389,6 +389,7 @@
       return true;
     } catch (err) {
       state.contextData = null;
+      renderAccountOptions();
       renderTodayHero();
       const ksBadge = $("ks-badge");
       ksBadge.className = "badge badge-warn";
@@ -497,6 +498,38 @@
     if (data.health) {
       $("telemetry-note").textContent =
         data.health.note + " Недоступные потоковые поля: " + data.health.unavailable_telemetry.join(", ") + ".";
+    }
+    renderAccountOptions();
+  }
+
+  function renderAccountOptions() {
+    const sel = $("account-select");
+    if (!sel) return;
+    const allAccs = (state.contextData && Array.isArray(state.contextData.available_accounts))
+      ? state.contextData.available_accounts
+      : [];
+    const windowAccs = allAccs.filter((a) => a.kind === "WINDOW");
+    const accs = windowAccs.length > 0 ? windowAccs : allAccs;
+    const sig = accs.length > 0
+      ? accs.map((a) => String(a.account_id) + ":" + String(a.label_ru || "")).join("|")
+      : (state.token ? "loading" : "disconnected");
+    if (sel.getAttribute("data-accs-sig") !== sig) {
+      clearNode(sel);
+      const opt0 = el("option", null, accs.length > 0 ? (windowAccs.length > 0 ? "Основной paper-счёт Sandbox (тестовые скрыты)…" : "Выбрать счёт из списка…") : (state.token ? "Счета в базе пока не найдены" : "Подключите токен — появится список счетов"));
+      opt0.setAttribute("value", "");
+      sel.appendChild(opt0);
+      accs.forEach((a) => {
+        const o = el("option", null, String(a.label_ru || a.account_id));
+        o.setAttribute("value", String(a.account_id));
+        sel.appendChild(o);
+      });
+      sel.setAttribute("data-accs-sig", sig);
+    }
+    const cur = accountIdValue();
+    if (cur && accs.some((a) => String(a.account_id) === cur)) {
+      sel.value = cur;
+    } else if (!cur) {
+      sel.value = "";
     }
   }
 
@@ -2431,15 +2464,15 @@
     clearNode(container);
     const byA = (sc && sc.by_author) || {};
     const defs = [
-      { key: "KIMI_ANALYST", title: "Мои решения Kimi (неделя 1)", badge: "KIMI_ANALYST" },
-      { key: "DETERMINISTIC_RUBRIC", title: "Рубрика по объёму и тренду (сервер)", badge: "РУБРИКА" }
+      { key: "KIMI_ANALYST", title: "Мои решения Kimi (анализирую я)", note: "решения принимаю я (Kimi)" },
+      { key: "DETERMINISTIC_RUBRIC", title: "Эталонное правило SMA/RSI/объём (без ИИ)", note: "механический скрипт, не ИИ · автозапись отключена" }
     ];
     const rows = defs.map((d) => {
       const a = byA[d.key] || {};
       const ba = a.by_action || {};
       const c1 = el("div");
       c1.appendChild(el("strong", null, d.title));
-      c1.appendChild(el("div", "muted", "метка в аудите: " + d.badge));
+      c1.appendChild(el("div", "muted", d.note));
       const wrCell = el("div");
       wrCell.appendChild(
         el(
@@ -2891,7 +2924,7 @@
       const bRow = el("div", "sc-badges-row");
       const actCls = item.action_code === "BUY" ? "badge-accent" : item.action_code === "SELL" ? "badge-warn" : "badge-neutral";
       bRow.appendChild(makeBadge(item.action_short_ru || item.action_code, actCls));
-      bRow.appendChild(makeBadge(item.author_kind === "KIMI_ANALYST" ? "Kimi" : "рубрика", item.author_kind === "KIMI_ANALYST" ? "badge-accent" : "badge-neutral"));
+      bRow.appendChild(makeBadge(item.author_kind === "KIMI_ANALYST" ? "Kimi" : "правило (без ИИ)", item.author_kind === "KIMI_ANALYST" ? "badge-accent" : "badge-neutral"));
       card.appendChild(bRow);
 
       const lv = el("div", "sc-levels", "лимит " + fmtPriceClean(item.entry_limit_price) + " · стоп " + fmtPriceClean(item.invalidation_price) + " · цель " + fmtPriceClean(item.target_price));
@@ -2958,7 +2991,7 @@
       c0.appendChild(el("strong", null, item.ticker + " "));
       const actCls = item.action_code === "BUY" ? "badge-accent" : item.action_code === "SELL" ? "badge-warn" : "badge-neutral";
       c0.appendChild(makeBadge(item.action_short_ru || item.action_code, actCls));
-      c0.appendChild(el("div", "muted", item.author_kind === "KIMI_ANALYST" ? "Kimi" : "рубрика"));
+      c0.appendChild(el("div", "muted", item.author_kind === "KIMI_ANALYST" ? "Kimi" : "правило (без ИИ)"));
       tr.appendChild(c0);
 
       const c1 = el("td");
@@ -3108,9 +3141,9 @@
     );
     addMetricCard(
       cards,
-      "Рубрика сервера (для сравнения)",
+      "Эталонное правило (без ИИ)",
       String(rA.evaluated_trades_count || 0) + " сделок",
-      "из " + String(rA.decisions_total || 0) + " решений · win-rate: " + (rA.win_rate_pct !== null && rA.win_rate_pct !== undefined ? fmtDecShort(rA.win_rate_pct, 2) + " %" : "—") + " · средний R: " + fmtR(rA.mean_r_multiple),
+      "старых контрольных решений: " + String(rA.decisions_total || 0) + " (автозапись отключена) · win-rate: " + (rA.win_rate_pct !== null && rA.win_rate_pct !== undefined ? fmtDecShort(rA.win_rate_pct, 2) + " %" : "—") + " · средний R: " + fmtR(rA.mean_r_multiple),
       null,
       null
     );
@@ -3247,7 +3280,7 @@
     const head = el("div", "chart-meta-line");
     const headLeft = el("div");
     headLeft.appendChild(el("strong", null, item.ticker + " " + (item.class_code || "") + " · " + (item.action_short_ru || item.action_code)));
-    headLeft.appendChild(el("div", "muted", "записано " + fmtIsoMsk(item.recorded_at_utc) + " · " + (item.author_kind === "KIMI_ANALYST" ? "моё решение (Kimi)" : "серверная рубрика")));
+    headLeft.appendChild(el("div", "muted", "записано " + fmtIsoMsk(item.recorded_at_utc) + " · " + (item.author_kind === "KIMI_ANALYST" ? "моё решение (Kimi)" : "эталонное правило (без ИИ)")));
     head.appendChild(headLeft);
     const stCls = item.counts_in_win_rate ? (item.is_win ? "badge-ok" : "badge-danger") : "badge-neutral";
     head.appendChild(makeBadge(shortScenarioStatusRu(item.status), stCls));
@@ -3813,6 +3846,7 @@
     $("weekly-report-md").textContent = "Токен очищен — текст недельного отчёта скрыт.";
     setAlert($("scenarios-error"), null);
     setAlert($("daily-report-error"), null);
+    renderAccountOptions();
     renderLinkedChip();
     renderChart();
   }
@@ -3846,6 +3880,7 @@
         el("p", "empty-state", "Счёт изменён — выберите логическую сделку заново после загрузки реестра.")
       );
       $("daily-account-id").value = accountIdValue();
+      renderAccountOptions();
       state.tradesBasisSummary = null;
       renderTradesBasisSummary("Загрузка реестра для выбранного счёта…");
       loadTrades();
@@ -3853,6 +3888,13 @@
       if (state.token && accountIdValue()) loadDailyReport();
     }
     $("btn-apply-account").addEventListener("click", onAccountChange);
+    $("account-select").addEventListener("change", function () {
+      const val = $("account-select").value;
+      if (!val) return;
+      $("account-id").value = val;
+      $("daily-account-id").value = val;
+      onAccountChange();
+    });
     $("btn-signals-refresh").addEventListener("click", function () {
       state.signalsOffset = 0;
       loadSignals();

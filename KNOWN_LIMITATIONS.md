@@ -29,12 +29,12 @@ paper-контура, реальный MOEX ISS датасет и честная
     **159 модулей** без ошибок; import-linter — **7 kept, 0 broken** (`Analyzed 136 files, 420 dependencies`);
     `scripts/generate_tinvest_proto.py --check` — `Generated T-Invest stubs match pinned sources` (exit `0`);
     `uv lock --check --offline` — exit `0` (`Resolved 57 packages`).
-  - `pytest` — **964 passed, 0 skipped, 0 failed** за **350.54 s** (весь скрипт DoD `355.18 s`, `exit code 0`; 1 стороннее предупреждение
+  - `pytest` — **964 passed, 0 skipped, 0 failed** за **316.35 s** (весь скрипт DoD `320.61 s`, `exit code 0`; 1 стороннее предупреждение
     `StarletteDeprecationWarning` из `fastapi.testclient` установленной Starlette про `httpx`/`httpx2`).
   - Гейт `check_module_coverage.py` пройден: `Signal` **48/48 строк и 8/8 веток (100%)**, OMS FSM **43/43 строк и
     18/18 веток (100%)**. Общее покрытие пакета: `percent_covered` (строки+ветки вместе, метрика coverage.py) —
-    **89.73%** (`89.73399413371094`, `percent_covered_display: "90"`; отдельно по строкам **92.89%** — 14 183/15 268 оператора,
-    по веткам **79.03%** — 3 561/4 506 ветки). Покрытие ключевых модулей пакетов в этом DoD (display): `taxes.py` — **91%**,
+    **89.75%** (`89.75058063213167`, `percent_covered_display: "90"`; отдельно по строкам **92.91%** — 14 209/15 294 оператора,
+    по веткам **79.06%** — 3 567/4 512 ветки). Покрытие ключевых модулей пакетов в этом DoD (display): `taxes.py` — **91%**,
     `paper_daemon.py` — **94%**, `streams.py` — **83%**, `broker_contour.py` —
     **86%**, `read_client.py` — **92%**, `execution.py` (брокерский) — **86%**; новые модули ADR-0019 — `order_recovery.py` — **79%**
     (354/425, 93/140), `telegram_alerts.py` — **92%** (206/219, 51/60); модули аналитики оснований/сценариев Decision Track v2 —
@@ -137,10 +137,10 @@ paper-контура, реальный MOEX ISS датасет и честная
     (`port 55432`, `synchronous_commit=on`, `timezone=UTC`), после **3 чистых проб** (`[0,0,0]`), с `creationflags = HIGH_PRIORITY_CLASS`,
     приоритетом `High` у тестового `postmaster` (наследуется новыми бэкендами) и временным приоритетом `BelowNormal` фоновых браузеров
     на время прогона (не закрывались и возвращены в `Normal` в `finally`), без вызова инструментов во время прогона **прошёл с первой
-    попытки этого окна: `exit code 0`: `964 passed, 0 skipped, 0 failed` за `350.54 s`** (весь DoD `355.18 s`; SHA-256 `5c667cbb…` и размер
+    попытки этого окна: `exit code 0`: `964 passed, 0 skipped, 0 failed` за `316.35 s`** (весь DoD `320.61 s`; SHA-256 `5c667cbb…` и размер
     `2168` байт скрипта DoD до/после идентичны), `ruff` **225 файлов**, `mypy` 25 строгих и 159 полных модулей, import-linter 7/7, `Signal`
-    и OMS FSM 100%, покрытие `89.73%`. Пороги `p99 <= 5 мс` и `>= 40` баров, `risk_limits.yaml` и код демона/теста не менялись. После штатной
-    остановки PostgreSQL (`rc=0`, `0` процессов `postgres.exe`) unit без БД дал **`804 passed, 1 skipped, 159 deselected` за `34.65 s`**
+    и OMS FSM 100%, покрытие `89.75%`. Пороги `p99 <= 5 мс` и `>= 40` баров, `risk_limits.yaml` и код демона/теста не менялись. После штатной
+    остановки PostgreSQL (`rc=0`, `0` процессов `postgres.exe`) unit без БД дал **`804 passed, 1 skipped, 159 deselected` за `34.29 s`**
     (`exit code 0`, **`804 + 1 + 159 = 964`**).
     Проверено также вживую в браузере на VPS:
     автологин по `#key=` с очисткой URL, все 4 вкладки, фильтры по подходу/статусу/тикеру/тегу, «карточки ↔ таблица», drill-down «→ к решениям»

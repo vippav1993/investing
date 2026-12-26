@@ -44,8 +44,12 @@
     </div>
     <p class="telemetry-note" id="telemetry-note">Потоковая телеметрия стакана и RecoveryCoordinator пока не подключена к БД — зелёный индикатор «OK» не выставляется по одному лишь наличию строк в БД.</p>
     <div class="account-bar">
-      <label for="account-id">Счёт (account_id)</label>
-      <input id="account-id" type="text" maxlength="64" autocomplete="off" placeholder="Введите account_id счёта (для сделок, портфеля и дневного отчёта)">
+      <label for="account-select">Выбор счёта</label>
+      <select id="account-select" class="account-select" aria-label="Выбор счёта из списка с понятной подписью">
+        <option value="">Список счетов появится после подключения…</option>
+      </select>
+      <label for="account-id" class="muted">или вручную:</label>
+      <input id="account-id" type="text" maxlength="64" autocomplete="off" placeholder="account_id (заполняется сам при выборе из списка)">
       <button id="btn-apply-account" type="button" class="btn">Применить счёт</button>
       <label class="checkbox-label"><input id="chk-auto-refresh" type="checkbox" checked> Автообновление 30 с</label>
       <span id="last-auto-refresh" class="muted"></span>
@@ -91,7 +95,7 @@
             <select id="scenario-filter-author">
               <option value="">Все подходы</option>
               <option value="KIMI_ANALYST">Только Kimi (мои решения)</option>
-              <option value="DETERMINISTIC_RUBRIC">Только серверная рубрика</option>
+              <option value="DETERMINISTIC_RUBRIC">Только эталонное правило (без ИИ)</option>
             </select>
           </label>
           <label>Статус
@@ -161,7 +165,8 @@
         </div>
 
         <div class="sub-panel">
-          <div class="subsection-title">Сравнение подходов: мои решения Kimi vs серверная рубрика</div>
+          <div class="subsection-title">Сравнение: мои решения Kimi vs эталонное механическое правило (без ИИ)</div>
+          <p class="scope-note">Слева — решения, которые анализирую и принимаю я (Kimi). Справа — простой неинтеллектуальный скрипт (SMA/RSI/объём), оставленный только как историческая линейка сравнения. Его автоматическая запись новых решений <strong>отключена по вашему решению</strong>: новые сценарии и прогнозы в журнал попадают только от Kimi.</p>
           <div id="scenarios-author-cards"><p class="empty-state">Данные появятся после загрузки журнала на вкладке «Мои сценарии».</p></div>
         </div>
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 from bisect import bisect_right
 from collections.abc import Iterator, Mapping, Sequence
@@ -258,6 +259,53 @@ class _PitBarIndex:
                 return b.close
             idx -= 1
         return None
+
+
+def _build_available_accounts(
+    rows: Sequence[Any],
+    main_account_ids: Sequence[str],
+) -> list[dict[str, Any]]:
+    main_set = set(main_account_ids)
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        aid = str(row["account_id"])
+        fills_n = int(row["fills_count"])
+        raw_ts = row.get("last_trade_ts")
+        last_day_msk = (
+            to_utc(raw_ts).astimezone(MSK).date().isoformat()
+            if isinstance(raw_ts, datetime)
+            else None
+        )
+        if aid in main_set:
+            kind = "WINDOW"
+            label_ru = f"Paper-окно Sandbox (основное, сделок: {fills_n})"
+        elif aid.startswith("ACC-PAPER-ISS-VPS-"):
+            kind = "ISS_REPLAY"
+            short = aid[len("ACC-PAPER-ISS-VPS-") :]
+            label_ru = f"Тестовый прогон ISS {short} (сделок: {fills_n})"
+        else:
+            kind = "SANDBOX_OTHER"
+            last_txt = (
+                f"последний день сделок {last_day_msk}" if last_day_msk else "исполнений пока нет"
+            )
+            label_ru = f"Счёт прогона {aid[:8]}… (сделок: {fills_n}, {last_txt})"
+        out.append(
+            {
+                "account_id": aid,
+                "kind": kind,
+                "label_ru": label_ru,
+                "fills_count": fills_n,
+                "last_trade_day_msk": last_day_msk,
+            }
+        )
+    out.sort(
+        key=lambda b: (
+            0 if b["kind"] == "WINDOW" else 1,
+            -int(b["fills_count"]),
+            str(b["account_id"]),
+        )
+    )
+    return out
 
 
 class PostgresAnalyticsService:
@@ -1029,6 +1077,10 @@ class PostgresAnalyticsService:
         return api_dict(series)
 
     def _get_context_sync(self) -> dict[str, Any]:
+        main_raw = os.environ.get(
+            "PAPER_REPORT_ACCOUNT_IDS", "50cf639d-5e4a-4fa5-8558-50a57f4f82b5"
+        )
+        main_ids = [x.strip() for x in main_raw.split() if x.strip()]
         with self._snapshot() as (conn, as_of):
             ks_row = (
                 conn.execute(text("SELECT * FROM kill_switch_state WHERE id = 1"))
@@ -1037,6 +1089,25 @@ class PostgresAnalyticsService:
             )
             if ks_row is None:
                 raise RegistryDataError("KILL_SWITCH_STATE_MISSING")
+
+            acc_rows = (
+                conn.execute(
+                    text(
+                        "SELECT a.account_id AS account_id,"
+                        " COALESCE(f.fills_count, 0)::bigint AS fills_count,"
+                        " f.last_trade_ts AS last_trade_ts"
+                        " FROM (SELECT account_id FROM cash_ledger UNION SELECT account_id FROM fills) a"
+                        " LEFT JOIN ("
+                        "   SELECT account_id, COUNT(*)::bigint AS fills_count, MAX(trade_ts) AS last_trade_ts"
+                        "   FROM fills GROUP BY account_id"
+                        " ) f ON f.account_id = a.account_id"
+                        " LIMIT 50"
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            available_accounts = _build_available_accounts(acc_rows, main_ids)
 
             rec_row = (
                 conn.execute(
@@ -1121,6 +1192,7 @@ class PostgresAnalyticsService:
                     "active_session_ambiguous": len(session_rows) > 1,
                 },
                 "health": health_block,
+                "available_accounts": available_accounts,
             }
         )
 

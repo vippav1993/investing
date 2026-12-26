@@ -28,11 +28,11 @@ T-Invest Sandbox со стримами/резервами/сверкой — ADR
 (строгий CSP, `X-API-Key`, токен только в `sessionStorage`, без демо-подмены и торговых кнопок).
 
 Неизменённый штатный `scripts/verify_phase0_dod.py` с живым **PostgreSQL 16.15** (свежий кластер через новый `initdb`), `MOEX_REQUIRE_DB=1` и Hypothesis CI
-(10 000 примеров; финальный прогон 2026-12-26 выполнен на итоговом дереве с терминалом аналитики на 4 вкладках варианта B и методологией Decision Track v2: правила v1/v2, шринкаж/Wilson, экономика лимитного входа, экспертные слои с `data_quality`, недельный Markdown-отчёт и регламент `docs/trading_analyst_playbook_ru.md`) прошёл с **`exit code 0`**: **964 passed, 0 skipped, 0 failed** за **350.54 s** (`355.18 s` весь скрипт DoD), `Signal` и OMS FSM —
-**100%** строк и веток, общее покрытие `percent_covered` **89.73%** (по строкам **92.89%**, по веткам **79.03%**);
+(10 000 примеров; финальный прогон 2026-12-26 выполнен на итоговом дереве с терминалом аналитики на 4 вкладках варианта B и методологией Decision Track v2: правила v1/v2, шринкаж/Wilson, экономика лимитного входа, экспертные слои с `data_quality`, недельный Markdown-отчёт и регламент `docs/trading_analyst_playbook_ru.md`) прошёл с **`exit code 0`**: **964 passed, 0 skipped, 0 failed** за **316.35 s** (`320.61 s` весь скрипт DoD), `Signal` и OMS FSM —
+**100%** строк и веток, общее покрытие `percent_covered` **89.75%** (по строкам **92.91%**, по веткам **79.06%**);
 ruff/format (**225 файлов**), `mypy --strict` (**25 модулей**), полный `mypy` (**159 модулей**), **7/7 контрактов import-linter**
 (`Analyzed 136 files, 420 dependencies`), `generate_tinvest_proto.py --check` и `uv lock --check --offline` прошли.
-После остановки временного PostgreSQL (`0` процессов `postgres.exe`) unit-прогон без БД дал **804 passed, 1 skipped, 159 deselected** за **34.65 s**
+После остановки временного PostgreSQL (`0` процессов `postgres.exe`) unit-прогон без БД дал **804 passed, 1 skipped, 159 deselected** за **34.29 s**
 (`exit code 0`, `804 + 1 + 159 = 964`). Страница `/dashboard` дополнительно проверена прежними 16 сценариями в headless Chrome (CDP) и браузерной проверкой во
 встроенном браузере на данных, записанных только `scripts/run_paper_replay.py` и настоящими сервисами сверки и телеметрии
 (цикл здоровья нейтральный → зелёный OK → устаревший, TCA против порога, MCFTR, серверная связь и 1440/390px), а на VPS в
@@ -203,7 +203,12 @@ curl -sS http://127.0.0.1:8000/readyz
     в `/opt/reports/daily` (`REPORT_DATE_MODE=today` по умолчанию; для полных закрытых суток `00:00–24:00` задаётся
     `REPORT_DATE_MODE=yesterday`), шлёт краткий plain-text дайджест только в whitelist чаты без `parse_mode` и без кнопок
     (`generate_paper_report.py --send-telegram`, при отправке до полуночи с явной пометкой, что окно суток ещё не закрыто и вечерняя
-    сессия может дополнить итог) и записывает детерминированную рубрику сценариев v2 по итогам только что закрывшейся сессии.
+    сессия может дополнить итог). Автоматическая запись механического эталонного правила (`RUN_DETERMINISTIC_RUBRIC`, по умолчанию `0`)
+    **отключена по решению пользователя — в Decision Track записываются только решения Kimi** («проанализируй рынок и обнови сценарии»).
+    То, что ранее в интерфейсе называлось «рубрикой (сервер)», было не другим ИИ, а простым неинтеллектуальным скриптом по SMA/RSI/объёму/фону MCFTR;
+    его 3 исторические записи от 26.12 остаются в append-only `audit_log` как контрольный эталон под подписью «Эталонное правило (без ИИ)»,
+    но новых автоматических записей больше нет. В полосе счёта интерфейса добавлен выпадающий список `#account-select` с русскими подписями
+    и числом исполнений (живые данные из существующего `/context` поле `available_accounts`, без новых маршрутов и без ручного копирования UUID).
     Шаг 4/4 в пятницу по МСК (или при `FORCE_WEEKLY_REPORT=1`) сохраняет недельный Markdown-разбор «Что работает сейчас»
     (`run_scenario_journal.py --mode weekly`) в `/opt/reports/weekly/scenario_week_YYYY-MM-DD.md`.
 
@@ -535,11 +540,11 @@ gitleaks detect --source . --verbose --redact  # после коммитов: п
   полный `mypy src/moex_agent scripts` (**159 модулей**) — без ошибок; `lint-imports` — **7 kept, 0 broken**
   (`Analyzed 136 files, 420 dependencies`); `scripts/generate_tinvest_proto.py --check` — стабы совпадают с запиненными `.proto` (exit `0`);
   `uv lock --check --offline` — exit `0` (`Resolved 57 packages`).
-- `pytest` — **964 passed, 0 skipped, 0 failed** за **350.54 s** (1 предупреждение — сторонний
+- `pytest` — **964 passed, 0 skipped, 0 failed** за **316.35 s** (1 предупреждение — сторонний
   `StarletteDeprecationWarning` из `fastapi.testclient` установленной версии Starlette про `httpx`/`httpx2`).
   Гейт `check_module_coverage.py` пройден: `Signal` **48/48 строк и 8/8 веток (100%)**, OMS FSM **43/43 строк и
-  18/18 веток (100%)**. Общее покрытие `coverage.py` (`percent_covered` — строки+ветки) — **89.73%** (по строкам
-  **92.89%** — 14 183/15 268 оператора, по веткам **79.03%** — 3 561/4 506 ветки). `agents/security.py` и
+  18/18 веток (100%)**. Общее покрытие `coverage.py` (`percent_covered` — строки+ветки) — **89.75%** (по строкам
+  **92.91%** — 14 209/15 294 оператора, по веткам **79.06%** — 3 567/4 512 ветки). `agents/security.py` и
   `agents/proposal_guard.py` сохранили **100%** строк и веток. Покрытие модулей: ADR-0019
   `order_recovery.py` — **79%** (354/425 строк, 93/140 веток) и `telegram_alerts.py` — **92%** (206/219, 51/60); модули
   аналитики/оснований Decision Track `analytics/rationale.py` — **85%** (112/127, 51/64), `analytics/scenarios.py` — **93%** (528/559, 166/188),
@@ -587,13 +592,13 @@ gitleaks detect --source . --verbose --redact  # после коммитов: п
     PostgreSQL 16.15 (`port 55432`, `synchronous_commit=on`, `timezone=UTC`), с 3 чистыми пробами (`[0,0,0]`), `creationflags = HIGH_PRIORITY_CLASS`,
     приоритетом `High` у тестового `postmaster` (наследуется всеми новыми SQL-бэкендами) и временным приоритетом `BelowNormal` фоновых
     браузеров на время прогона (не закрывались и гарантированно возвращены в `Normal` в `finally`) и без вызова инструментов во время
-    прогона — **прошёл с первой попытки этого окна: `964 passed, 0 skipped, 0 failed` за `350.54 s` (весь DoD `355.18 s`, `exit code 0`)**. SHA-256 скрипта DoD (`5c667cbb…`) и размер (`2168` байт)
+    прогона — **прошёл с первой попытки этого окна: `964 passed, 0 skipped, 0 failed` за `316.35 s` (весь DoD `320.61 s`, `exit code 0`)**. SHA-256 скрипта DoD (`5c667cbb…`) и размер (`2168` байт)
     до/после совпали; пороги `p99 <= 5 мс` и `>= 40` баров, `risk_limits.yaml`, `quant_gate.yaml`, `core/config.py` и схема БД
     (`0001_phase0_schema`, без новых миграций) не менялись.
 - После полной остановки временного кластера PostgreSQL (`pg_ctl stop -m fast` — `rc=0`, проверено **`0` процессов `postgres.exe`**)
   unit-прогон без БД (`pytest -p no:cacheprovider -m "not integration" -q`, `MOEX_REQUIRE_DB=0`, без `HYPOTHESIS_PROFILE`) дал
   **804 passed, 1 skipped** (ожидаемый skip теста `readyz` на недоступной БД в `tests/api/test_api.py:96`), **159 deselected**
-  (`exit code 0`, **34.65 s**). В сумме `804 + 1 + 159 = 964` — все тесты проекта. Временные каталоги `.tools` и `.verify_tmp` удалены.
+  (`exit code 0`, **34.29 s**). В сумме `804 + 1 + 159 = 964` — все тесты проекта. Временные каталоги `.tools` и `.verify_tmp` удалены.
 
 **Что закрыто кодом и проверено в этапах ADR-0013…0022:**
 - **Налоги НК РФ и дивиденды (ADR-0013):** `execution/taxes.py` + `config/tax_rules.yaml` (`verified_at`, `law_ref`,

@@ -210,7 +210,14 @@ html, body {
 }
 
 .account-bar input {
-  flex: 1 1 280px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.account-bar select.account-select {
+  flex: 0 1 430px;
+  min-width: 240px;
+  max-width: 100%;
 }
 
 .banner, .inline-alert {

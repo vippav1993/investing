@@ -12,7 +12,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 if ([string]::IsNullOrWhiteSpace($VpsHost)) {
-    $VpsHost = "153.51.188.176"
+    $VpsHost = "153.51.182.81"
     $ipFile = Join-Path ([Environment]::GetFolderPath("Desktop")) "MOEX_VPS_IP.txt"
     if (Test-Path $ipFile) {
         foreach ($rawLine in Get-Content $ipFile -Encoding UTF8) {

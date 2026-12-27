@@ -86,7 +86,7 @@ curl -sS http://127.0.0.1:8000/readyz
 - **Вход одним кликом через SSH-туннель к VPS (рекомендуется для VPS):** двойной клик по ярлыку на рабочем столе
   `MOEX Дашборд.cmd` или запуск `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/open_dashboard.ps1`.
   Скрипт берёт `API_TOKEN` прямо из локального `.env` на ПК (он совпадает с серверным), проверяет/поднимает SSH-туннель
-  `127.0.0.1:18080` с компрессией `-C` (ключ `~/.ssh/yandex_key`; IP читается из `Desktop\MOEX_VPS_IP.txt`, по умолчанию `153.51.188.176`):
+  `127.0.0.1:18080` с компрессией `-C` (ключ `~/.ssh/yandex_key`; IP читается из `Desktop\MOEX_VPS_IP.txt`, по умолчанию `153.51.182.81`):
   если TCP `22` до VPS доступен напрямую — туннель идёт напрямую без прокси; только если прямой `22` недоступен (DPI/ТСПУ провайдера),
   используется локальный `~/.moex_ssh_relay/ssh_config`. Туннель переиспользуется только если через него отвечают и `/readyz`,
   и `/dashboard` целиком. Скрипт открывает браузер с одноразовым параметром **`#key=…` в фрагменте URL**. Фрагмент после `#` браузер
@@ -94,8 +94,8 @@ curl -sS http://127.0.0.1:8000/readyz
   токен ещё до загрузки основного `dashboard.js`, сохраняет его только в `sessionStorage` вкладки и сразу удаляет `#key=…` из адресной
   строки через `history.replaceState` (`consumeFragmentKey` в `dashboard.js` оставлен как страховка). CSP не меняется (`script-src 'self'`).
 - **Альтернатива при блокировке IP VPS провайдером — публичный HTTPS через Cloudflare Tunnel и браузерный VPN:**
-  `scripts/ops/open_dashboard_https.ps1` (или ярлык `MOEX Дашборд (HTTPS через VPN).cmd`) берёт HTTPS-адрес из `Desktop\MOEX_HTTPS_URL.txt`
-  и открывает `/dashboard#key=…`. На VPS работает изолированный systemd-сервис `moex-cloudflared.service` (исходящий туннель к Cloudflare),
+  `scripts/ops/open_dashboard_https.ps1` (или ярлык `MOEX Дашборд (HTTPS через VPN).cmd`) сначала запрашивает актуальный URL туннеля
+  с VPS по SSH из `/run/moex/cloudflared_url` (резерв — файл `Desktop\MOEX_HTTPS_URL.txt`) и открывает `/dashboard#key=…`. На VPS работает изолированный systemd-сервис `moex-cloudflared.service` (исходящий туннель к Cloudflare),
   актуальный URL лежит в `/run/moex/cloudflared_url`. Бесплатные домены `*.trycloudflare.com` режутся по SNI у части провайдеров (МТС),
   поэтому открывать их нужно с включённым расширением VPN в браузере. API-ответы сжимаются `GZipMiddleware` (`/context` ~3,08 МБ → ~218 КБ
   на проводе); автообновление раз в 30 с запрашивает лёгкий `/context?include_scanner_details=false` (~45 КБ на проводе) без потери уже

@@ -38,6 +38,29 @@ function Test-ApiReady([int]$localPort) {
     }
 }
 
+function Test-TunnelFullPage([int]$localPort) {
+    try {
+        $r = Invoke-WebRequest -UseBasicParsing -Uri ("http://127.0.0.1:" + $localPort + "/dashboard") -TimeoutSec 8
+        return ($r.StatusCode -eq 200 -and $r.RawContentLength -gt 10000)
+    } catch {
+        return $false
+    }
+}
+
+function Test-TcpPort([string]$hostName, [int]$portNumber, [int]$timeoutMs = 2500) {
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $async = $client.BeginConnect($hostName, $portNumber, $null, $null)
+        if (-not $async.AsyncWaitHandle.WaitOne($timeoutMs)) { return $false }
+        $client.EndConnect($async)
+        return $client.Connected
+    } catch {
+        return $false
+    } finally {
+        $client.Close()
+    }
+}
+
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = (Resolve-Path (Join-Path $scriptDir "..\..")).Path
 $envPath = Join-Path $repoRoot ".env"
@@ -65,7 +88,7 @@ if (-not (Test-Path $SshExe)) {
     $SshExe = "ssh.exe"
 }
 
-if (Test-ApiReady $Port) {
+if ((Test-ApiReady $Port) -and (Test-TunnelFullPage $Port)) {
     Write-Step "Existing local tunnel on 127.0.0.1:$Port already serves a healthy API; reusing it."
 } else {
     # Port may be held by a stale ssh forward to this same VPS that no longer passes traffic.
@@ -90,17 +113,26 @@ if (Test-ApiReady $Port) {
         "-i", $SshKey,
         "-o", "IdentitiesOnly=yes",
         "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ExitOnForwardFailure=yes",
-        "-o", "ConnectTimeout=10",
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=3",
+        "-C",
         "-N",
         "-L", ("127.0.0.1:" + $Port + ":127.0.0.1:8000")
     )
-    # Optional local ssh_config (e.g. TCP relay bridge when ISP route to VPS IP drops port 22).
+    # Direct TCP route to VPS SSH is fastest and has no third-party proxies.
+    # Only fall back to optional local relay ssh_config if direct port 22 is unreachable.
     $localRelayCfg = Join-Path $env:USERPROFILE ".moex_ssh_relay\ssh_config"
-    if (Test-Path -LiteralPath $localRelayCfg) {
+    if (Test-TcpPort $VpsHost 22 2500) {
+        Write-Step "Direct TCP to ${VpsHost}:22 is reachable; using direct SSH tunnel without relays."
+        $sshArgs = @("-o", "ConnectTimeout=10") + $sshArgs
+    } elseif (Test-Path -LiteralPath $localRelayCfg) {
+        Write-Step "Direct TCP to ${VpsHost}:22 is unreachable (ISP block); falling back to relay ssh_config."
+        $sshArgs = @("-o", "ConnectTimeout=45") + $sshArgs
         $sshArgs += @("-F", $localRelayCfg)
+    } else {
+        $sshArgs = @("-o", "ConnectTimeout=10") + $sshArgs
     }
     $sshArgs += ($SshUser + "@" + $VpsHost)
     $quotedArgs = foreach ($a in $sshArgs) {

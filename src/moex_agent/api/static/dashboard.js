@@ -58,6 +58,7 @@
     dailyMarkdown: "",
     weeklyMarkdown: "",
     contextData: null,
+    contextInFlight: null,
     activeTab: "scenarios",
     scenarioFilterAuthor: "",
     scenarioFilterStatus: "",
@@ -287,6 +288,7 @@
     }
     if (err.status === 404) return "Запись не найдена (404).";
     if (err.status === 0) return err.message || "Сетевая ошибка запроса.";
+    if (err.status === undefined && err.message) return "Сбой обработки данных в интерфейсе: " + String(err.message);
     return "Ошибка API (HTTP " + err.status + ", код " + (err.code || "—") + ").";
   }
 
@@ -310,27 +312,44 @@
     if (sentToken) headers["X-API-Key"] = sentToken;
 
     let response;
+    let body = null;
+    const controller = new window.AbortController();
+    const timer = setTimeout(function () {
+      controller.abort();
+    }, 45000);
     try {
       response = await fetch(url, {
         method: "GET",
         headers: headers,
         cache: "no-store",
         credentials: "omit",
+        signal: controller.signal,
       });
+      try {
+        body = await response.json();
+      } catch (parseErr) {
+        body = null;
+      }
     } catch (networkErr) {
+      const isTimeout = Boolean(networkErr && networkErr.name === "AbortError");
       throw {
         status: 0,
         code: "network_error",
         reasonCode: null,
-        message: "Не удалось подключиться к локальному серверу API (проверьте, что сервис запущен).",
+        message: isTimeout
+          ? "Истекло время ожидания ответа API (45 с) — запрос отменён, канал до сервера слишком медленный. Нажмите «Обновить всё»."
+          : "Не удалось подключиться к локальному серверу API (проверьте локальный туннель — ярлык «MOEX Дашборд»).",
       };
+    } finally {
+      clearTimeout(timer);
     }
-
-    let body = null;
-    try {
-      body = await response.json();
-    } catch (parseErr) {
-      body = null;
+    if (body === null && response.ok) {
+      throw {
+        status: 0,
+        code: "network_error",
+        reasonCode: null,
+        message: "Ответ API оборвался до конца JSON (соединение через туннель прервалось). Нажмите «Обновить всё».",
+      };
     }
     if (!response.ok) {
       const detail = body ? body.detail : null;
@@ -381,9 +400,33 @@
     };
   }
 
-  async function loadContext() {
+  function mergeScannerHeavyFields(prevMs, nextMs) {
+    if (!prevMs || !nextMs || !Array.isArray(prevMs.items) || !Array.isArray(nextMs.items)) return;
+    const byTicker = {};
+    prevMs.items.forEach((it) => {
+      if (it && it.ticker !== undefined && it.ticker !== null) byTicker[String(it.ticker)] = it;
+    });
+    nextMs.items.forEach((it) => {
+      if (!it || Array.isArray(it.indicators)) return;
+      const prev = byTicker[String(it.ticker)];
+      if (!prev) return;
+      if (Array.isArray(prev.indicators)) it.indicators = prev.indicators;
+      if (prev.plan_long !== undefined) it.plan_long = prev.plan_long;
+      if (prev.plan_short !== undefined) it.plan_short = prev.plan_short;
+      if (prev.confluence !== undefined) it.confluence = prev.confluence;
+    });
+  }
+
+  async function doLoadContext(light) {
     try {
-      const data = await apiGet("/internal/v1/analytics/context");
+      const params = light ? { include_scanner_details: false } : {};
+      const data = await apiGet("/internal/v1/analytics/context", params);
+      if (!data || typeof data !== "object") {
+        throw { status: 0, code: "network_error", reasonCode: null, message: "Пустой или некорректный ответ /context." };
+      }
+      if (light && state.contextData) {
+        mergeScannerHeavyFields(state.contextData.market_scanner, data.market_scanner);
+      }
       state.contextData = data;
       renderContext(data);
       renderTodayHero();
@@ -401,6 +444,38 @@
       healthBadge.textContent = "Здоровье: нет данных от API";
       setAlert($("global-banner"), describeApiError(err), errorKind(err) === "danger" ? "danger" : "warn");
       return false;
+    }
+  }
+
+  async function loadContext(opts) {
+    if (state.contextInFlight) {
+      return state.contextInFlight;
+    }
+    const light = Boolean(opts && opts.light);
+    const task = doLoadContext(light);
+    state.contextInFlight = task;
+    try {
+      return await task;
+    } finally {
+      state.contextInFlight = null;
+    }
+  }
+
+  async function ensureScannerItemDetail(ticker) {
+    if (!ticker || !state.token || !state.contextData || !state.contextData.market_scanner) return;
+    const items = state.contextData.market_scanner.items || [];
+    const cur = items.find((x) => x && String(x.ticker) === String(ticker));
+    if (!cur || Array.isArray(cur.indicators)) return;
+    try {
+      const data = await apiGet("/internal/v1/analytics/market/scanner-item", { ticker: String(ticker) });
+      if (data && data.item && state.contextData && state.contextData.market_scanner) {
+        const list = state.contextData.market_scanner.items || [];
+        const idx = list.findIndex((x) => x && String(x.ticker) === String(ticker));
+        if (idx >= 0) list[idx] = data.item;
+        renderMarketScanner();
+      }
+    } catch (err) {
+      // Summary table remains usable even if a single detail card fails to load.
     }
   }
 
@@ -498,8 +573,9 @@
         : "нет активного окна в календаре";
     }
     if (data.health) {
+      const unavail = Array.isArray(data.health.unavailable_telemetry) ? data.health.unavailable_telemetry.join(", ") : "—";
       $("telemetry-note").textContent =
-        data.health.note + " Недоступные потоковые поля: " + data.health.unavailable_telemetry.join(", ") + ".";
+        String(data.health.note || "") + " Недоступные потоковые поля: " + unavail + ".";
     }
     renderAccountOptions();
     renderMarketScanner();
@@ -747,6 +823,7 @@
   function selectScannerTicker(ticker, shouldScroll) {
     state.scannerSelectedTicker = ticker ? String(ticker) : null;
     renderMarketScanner();
+    ensureScannerItemDetail(state.scannerSelectedTicker);
     if (shouldScroll) {
       const box = $("scanner-detail-box");
       if (box && typeof box.scrollIntoView === "function") {
@@ -4165,7 +4242,7 @@
     if (typeof document.visibilityState === "string" && document.visibilityState === "hidden") return;
     state.autoRefreshInFlight = true;
     try {
-      await loadContext();
+      await loadContext({ light: true });
       await loadSignals();
       if (accountIdValue()) {
         await loadTrades();
@@ -4680,9 +4757,16 @@
     }
     const saved = sessionStorage.getItem(STORAGE_KEY);
     if (saved) {
+      const fromBootLink = sessionStorage.getItem("moex_agent_dash_key_from_link");
+      if (fromBootLink) sessionStorage.removeItem("moex_agent_dash_key_from_link");
       state.token = saved;
       $("api-token").value = saved;
-      updateAuthStatus("Восстановлен токен из sessionStorage этой вкладки — выполняется проверка API.", false);
+      updateAuthStatus(
+        fromBootLink
+          ? "Токен принят из ссылки (#key=…) и сразу удалён из адресной строки; хранится только в sessionStorage этой вкладки."
+          : "Восстановлен токен из sessionStorage этой вкладки — выполняется проверка API.",
+        false
+      );
       refreshAll();
     } else {
       renderChart();

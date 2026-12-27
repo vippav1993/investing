@@ -996,6 +996,50 @@ def _query_market_scanner(conn: Connection, as_of: datetime) -> dict[str, Any]:
     }
 
 
+_SCANNER_DETAIL_FIELDS = ("indicators", "plan_long", "plan_short", "confluence")
+
+
+def lightweight_context_payload(context: Mapping[str, Any]) -> dict[str, Any]:
+    ms = context.get("market_scanner")
+    if not isinstance(ms, Mapping):
+        return dict(context)
+    raw_items = ms.get("items")
+    light_items: list[Any] = []
+    if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)):
+        for it in raw_items:
+            if isinstance(it, Mapping):
+                light_items.append({k: v for k, v in it.items() if k not in _SCANNER_DETAIL_FIELDS})
+            else:
+                light_items.append(it)
+    light_ms = dict(ms)
+    light_ms["items"] = light_items
+    light_ms["details_included"] = False
+    out = dict(context)
+    out["market_scanner"] = light_ms
+    return out
+
+
+def build_scanner_item_payload(context: Mapping[str, Any], ticker: str) -> dict[str, Any]:
+    wanted = ticker.strip().upper()
+    ms = context.get("market_scanner")
+    ms_map = ms if isinstance(ms, Mapping) else {}
+    raw_items = ms_map.get("items")
+    found: Mapping[str, Any] | None = None
+    if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)):
+        for it in raw_items:
+            if isinstance(it, Mapping) and str(it.get("ticker", "")).upper() == wanted:
+                found = it
+                break
+    return {
+        "as_of": context.get("as_of"),
+        "ticker": wanted,
+        "found": found is not None,
+        "item": dict(found) if found is not None else None,
+        "mcftr_change_5d_pct": ms_map.get("mcftr_change_5d_pct"),
+        "mcftr_change_20d_pct": ms_map.get("mcftr_change_20d_pct"),
+    }
+
+
 class PostgresAnalyticsService:
     """Read-only analytics queries over a single REPEATABLE READ READ ONLY snapshot."""
 

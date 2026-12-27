@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import structlog
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, generate_latest
 from pydantic import ValidationError
@@ -31,6 +32,8 @@ from moex_agent.analytics.service import (
     SourceFilter,
     TradeSort,
     TradeStatusFilter,
+    build_scanner_item_payload,
+    lightweight_context_payload,
 )
 from moex_agent.analytics.trades import RegistryDataError
 from moex_agent.core.config import Settings
@@ -90,6 +93,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url=None,
         lifespan=lifespan,
     )
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
     expected_token = cfg.api_token.get_secret_value()
 
     def require_api_token(x_api_key: Annotated[str | None, Header()] = None) -> None:
@@ -280,8 +284,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.get("/internal/v1/analytics/context", dependencies=[Depends(require_api_token)])
-    async def get_context_analytics() -> dict[str, Any]:
-        return await _run_analytics(analytics_service.get_context())
+    async def get_context_analytics(
+        include_scanner_details: Annotated[bool, Query()] = True,
+    ) -> dict[str, Any]:
+        data = await _run_analytics(analytics_service.get_context())
+        if include_scanner_details:
+            return data
+        return lightweight_context_payload(data)
+
+    @app.get(
+        "/internal/v1/analytics/market/scanner-item",
+        dependencies=[Depends(require_api_token)],
+    )
+    async def get_scanner_item_analytics(
+        ticker: Annotated[str, Query(min_length=1, max_length=16)],
+    ) -> dict[str, Any]:
+        data = await _run_analytics(analytics_service.get_context())
+        return build_scanner_item_payload(data, ticker)
 
     @app.get("/internal/v1/analytics/portfolio", dependencies=[Depends(require_api_token)])
     async def get_portfolio_analytics(
@@ -334,6 +353,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Static UI shell only: contains no data, tokens or secrets. Every data request from JS
     # calls the X-API-Key protected endpoints above. Fixed filenames -> no path traversal.
     dashboard_html = (_STATIC_UI_DIR / "dashboard.html").read_text(encoding="utf-8")
+    dashboard_boot_js = (_STATIC_UI_DIR / "boot.js").read_text(encoding="utf-8")
     dashboard_js = (_STATIC_UI_DIR / "dashboard.js").read_text(encoding="utf-8")
     dashboard_css = (_STATIC_UI_DIR / "dashboard.css").read_text(encoding="utf-8")
 
@@ -347,6 +367,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return HTMLResponse(
             content=dashboard_html,
             media_type="text/html; charset=utf-8",
+            headers=_UI_SECURITY_HEADERS,
+        )
+
+    @app.get("/dashboard/boot.js", response_model=None, include_in_schema=False)
+    async def dashboard_boot_script() -> Response:
+        return Response(
+            content=dashboard_boot_js,
+            media_type="text/javascript; charset=utf-8",
             headers=_UI_SECURITY_HEADERS,
         )
 

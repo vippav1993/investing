@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 STATIC_DIR = Path(__file__).resolve().parents[2] / "src" / "moex_agent" / "api" / "static"
 
 
@@ -65,16 +67,18 @@ def _strip_js_literals_and_comments(src: str) -> str:
     return "".join(out)
 
 
-def test_dashboard_js_has_no_forbidden_dom_or_storage_apis() -> None:
-    js = (STATIC_DIR / "dashboard.js").read_text(encoding="utf-8")
+@pytest.mark.parametrize("js_name", ["dashboard.js", "boot.js"])
+def test_dashboard_js_has_no_forbidden_dom_or_storage_apis(js_name: str) -> None:
+    js = (STATIC_DIR / js_name).read_text(encoding="utf-8")
     html = (STATIC_DIR / "dashboard.html").read_text(encoding="utf-8")
     for bad in ("innerHTML", "localStorage", "eval(", "insertAdjacentHTML", ".style."):
         assert bad not in js
     assert 'style="' not in html and "<script>" not in html
 
 
-def test_dashboard_js_called_helpers_and_dom_ids_exist() -> None:
-    js = (STATIC_DIR / "dashboard.js").read_text(encoding="utf-8")
+@pytest.mark.parametrize("js_name", ["dashboard.js", "boot.js"])
+def test_dashboard_js_called_helpers_and_dom_ids_exist(js_name: str) -> None:
+    js = (STATIC_DIR / js_name).read_text(encoding="utf-8")
     html = (STATIC_DIR / "dashboard.html").read_text(encoding="utf-8")
 
     html_ids = set(re.findall(r'id="([^"]+)"', html))

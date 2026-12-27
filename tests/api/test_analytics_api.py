@@ -44,6 +44,7 @@ def test_analytics_routes_are_get_only_and_require_token() -> None:
         "/internal/v1/analytics/trades/{cycle_id}",
         "/internal/v1/analytics/market/bars",
         "/internal/v1/analytics/context",
+        "/internal/v1/analytics/market/scanner-item",
         "/internal/v1/analytics/portfolio",
         "/internal/v1/analytics/daily-report",
         "/internal/v1/analytics/scenarios",
@@ -67,6 +68,7 @@ def test_analytics_routes_are_get_only_and_require_token() -> None:
             f"/internal/v1/analytics/trades/{uuid4()}?account_id=ACC1",
             "/internal/v1/analytics/market/bars?instrument_uid=uid-a",
             "/internal/v1/analytics/context",
+            "/internal/v1/analytics/market/scanner-item?ticker=LKOH",
             "/internal/v1/analytics/portfolio?account_id=ACC1",
             "/internal/v1/analytics/daily-report?account_id=ACC1",
             "/internal/v1/analytics/scenarios",
@@ -206,6 +208,7 @@ def test_dashboard_static_routes_csp_and_no_secrets_or_unsafe_dom() -> None:
         for path in (
             "/dashboard",
             "/dashboard/",
+            "/dashboard/boot.js",
             "/dashboard/dashboard.js",
             "/dashboard/dashboard.css",
         ):
@@ -224,6 +227,9 @@ def test_dashboard_static_routes_csp_and_no_secrets_or_unsafe_dom() -> None:
 
         html = html_r.text
         assert 'src="/dashboard/dashboard.js"' in html
+        assert 'src="/dashboard/boot.js"' in html
+        assert html.index('src="/dashboard/boot.js"') < html.index('src="/dashboard/dashboard.js"')
+        assert "defer" not in html.split('src="/dashboard/boot.js"')[1].split(">")[0]
         assert 'href="/dashboard/dashboard.css"' in html
         assert 'style="' not in html and "<script>" not in html
         assert "Визуальные сигналы" in html and "Реестр с аналитикой сделок" in html
@@ -340,6 +346,8 @@ def test_dashboard_static_files_packaged_in_wheel_config() -> None:
     for fname in ("dashboard.html", "dashboard.css", "dashboard.js"):
         p = root / "src" / "moex_agent" / "api" / "static" / fname
         assert p.is_file() and p.stat().st_size > 1000
+    boot_p = root / "src" / "moex_agent" / "api" / "static" / "boot.js"
+    assert boot_p.is_file() and boot_p.stat().st_size > 500
 
 
 def test_daily_report_and_scenarios_routes_passthrough(
@@ -419,8 +427,118 @@ def test_dashboard_supports_one_time_fragment_key_and_strips_hash() -> None:
         assert "window.location.hash" in js
         assert "window.history.replaceState" in js
         assert "consumeFragmentKey" in js
+        boot_js = client.get("/dashboard/boot.js").text
+        assert "window.location.hash" in boot_js
+        assert "window.history.replaceState" in boot_js
         for forbidden in ("innerHTML", "localStorage", "eval(", "insertAdjacentHTML", ".style."):
-            assert forbidden not in js
+            assert forbidden not in js and forbidden not in boot_js
+
+
+def test_context_lightweight_mode_scanner_item_and_gzip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from moex_agent.analytics.service import (
+        build_scanner_item_payload,
+        lightweight_context_payload,
+    )
+
+    app = create_app(_cfg())
+    service: Any = app.state.analytics_service
+
+    def _row(ticker: str) -> dict[str, Any]:
+        return {
+            "ticker": ticker,
+            "price": "123.45",
+            "long_score": 61,
+            "short_score": 22,
+            "indicators": [
+                {
+                    "index": i,
+                    "role_in_ensemble": f"роль {i} — пояснение на русском языке для теста сжатия",
+                }
+                for i in range(1, 21)
+            ],
+            "plan_long": {"entry_ru": "вход по триггеру " * 20},
+            "plan_short": {"entry_ru": "план снижения " * 20},
+            "confluence": {"groups": ["тренд", "объём"] * 30},
+            "summary_ru": "Краткое пояснение по бумаге с метриками и вето. " * 60,
+        }
+
+    sample_ctx: dict[str, Any] = {
+        "as_of": "2026-12-27T10:00:00Z",
+        "trading_env": "paper",
+        "market_scanner": {
+            "tracked_count": 2,
+            "breadth": {"pct_above_ma200": "28.3"},
+            "items": [_row("LKOH"), _row("SBER")],
+        },
+    }
+
+    async def fake_context() -> dict[str, Any]:
+        return sample_ctx
+
+    monkeypatch.setattr(service, "get_context", fake_context)
+
+    with TestClient(app) as client:
+        headers = {"X-API-Key": TOKEN}
+        r_full = client.get(
+            "/internal/v1/analytics/context", headers={**headers, "Accept-Encoding": "gzip"}
+        )
+        assert r_full.status_code == 200
+        assert r_full.headers.get("content-encoding") == "gzip"
+        assert len(r_full.json()["market_scanner"]["items"][0]["indicators"]) == 20
+
+        r_light = client.get(
+            "/internal/v1/analytics/context?include_scanner_details=false",
+            headers={**headers, "Accept-Encoding": "gzip"},
+        )
+        assert r_light.status_code == 200
+        assert r_light.headers.get("content-encoding") == "gzip"
+        ms_light = r_light.json()["market_scanner"]
+        assert ms_light["breadth"] == {"pct_above_ma200": "28.3"}
+        assert ms_light["details_included"] is False
+        for it in ms_light["items"]:
+            assert "indicators" not in it
+            assert "plan_long" not in it
+            assert "plan_short" not in it
+            assert "confluence" not in it
+            assert it["ticker"] in ("LKOH", "SBER") and it["long_score"] == 61
+
+        assert "indicators" in sample_ctx["market_scanner"]["items"][0]
+        assert "details_included" not in sample_ctx["market_scanner"]
+
+        r_item = client.get(
+            "/internal/v1/analytics/market/scanner-item?ticker=lkoh", headers=headers
+        )
+        assert r_item.status_code == 200
+        body = r_item.json()
+        assert body["found"] is True and body["ticker"] == "LKOH"
+        assert body["item"]["ticker"] == "LKOH" and len(body["item"]["indicators"]) == 20
+
+        r_missing = client.get(
+            "/internal/v1/analytics/market/scanner-item?ticker=UNKNOWN", headers=headers
+        )
+        assert r_missing.status_code == 200
+        assert r_missing.json() == {
+            "as_of": "2026-12-27T10:00:00Z",
+            "ticker": "UNKNOWN",
+            "found": False,
+            "item": None,
+            "mcftr_change_5d_pct": None,
+            "mcftr_change_20d_pct": None,
+        }
+
+        r_bad_param = client.get(
+            "/internal/v1/analytics/market/scanner-item?ticker=", headers=headers
+        )
+        assert r_bad_param.status_code == 422
+
+    assert lightweight_context_payload({"trading_env": "paper"}) == {"trading_env": "paper"}
+    weird = {"market_scanner": {"items": ["x", {"ticker": "GAZP", "indicators": [1]}]}}
+    lw = lightweight_context_payload(weird)
+    assert lw["market_scanner"]["items"] == ["x", {"ticker": "GAZP"}]
+    assert weird["market_scanner"]["items"][1] == {"ticker": "GAZP", "indicators": [1]}
+    assert build_scanner_item_payload({}, "SBER")["found"] is False
 
 
 def test_dashboard_variant_b_terminal_tabs_and_workspace_present() -> None:

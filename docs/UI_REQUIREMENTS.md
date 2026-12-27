@@ -326,18 +326,22 @@ sandbox-контура со стримами/сверкой и L2-дрилла �
   4. **«Реестр сделок»** — прежний блок 2 (FIFO-циклы, PnL, комиссии, портфель и критерий paper, сверка проводок); из карточки сделки
      кнопки связанных сигналов открывают нужный сигнал на вкладке «Визуальные сигналы» без потери фильтра реестра.
 - Вход в один клик через `scripts/ops/open_dashboard.ps1` / ярлык на рабочем столе использует одноразовый `#key=…` во фрагменте URL
-  (не отправляется в HTTP-запросах и логах); `consumeFragmentKey` сохраняет токен только в `sessionStorage` и сразу удаляет хеш через
-  `history.replaceState`. Автообновление раз в 30 с работает только при непустом токене и видимой вкладке, защищено от наложения запросов
-  и перерисовывает деталь сценария только при изменении сигнатуры исхода (обновляя SVG графика отдельно от `<details>`).
+  (не отправляется в HTTP-запросах и логах); синхронный `boot.js` (подключается до `defer`-скрипта `dashboard.js`, CSP `script-src 'self'`
+  не меняется) сразу удаляет хеш через `history.replaceState` и пишет токен только в `sessionStorage`, а `consumeFragmentKey` в
+  `dashboard.js` сохранён как резервный путь. Ответы API сжимаются `GZipMiddleware` (`minimum_size=1024`); автообновление раз в 30 с
+  работает только при непустом токене и видимой вкладке, защищено от наложения запросов, запрашивает `/context?include_scanner_details=false`
+  (без тяжёлых `indicators`/`plan_*`/`confluence`, с сохранением уже загруженных полей карточки и точечной догрузкой по
+  `/internal/v1/analytics/market/scanner-item`) и перерисовывает деталь сценария только при изменении сигнатуры исхода. `fetch` в `apiGet`
+  ограничен таймаутом 45 с (`AbortController`), обрыв JSON не приводит к молчаливому `null`, а показывает понятную ошибку сети.
 - Все панели и новые контейнеры очищаются при «Очистить», при ошибках источника показывают явное состояние недоступности вместо прежних
   чисел; JS не использует `innerHTML`, `localStorage`, `eval`, `.style`. Статический тест `tests/api/test_dashboard_js_static.py`
   дополнительно проверяет отсутствие неопределённых JS-вызовов и неизвестных DOM ID на каждом прогоне pytest.
 
 ### Страница `/dashboard`: реализация первой версии
 
-Статические файлы находятся в `src/moex_agent/api/static/` (`dashboard.html`, `dashboard.css`, `dashboard.js`),
-включены в wheel настройкой `force-include` в `pyproject.toml`. Маршруты `/dashboard` (и `/dashboard/`), `/dashboard/dashboard.js`,
-`/dashboard/dashboard.css` (и `/favicon.ico` → 204) — только `GET`, без параметров пути (нет path traversal). Статика
+Статические файлы находятся в `src/moex_agent/api/static/` (`dashboard.html`, `dashboard.css`, `boot.js`, `dashboard.js`),
+включены в wheel настройкой `force-include` в `pyproject.toml`. Маршруты `/dashboard` (и `/dashboard/`), `/dashboard/boot.js`,
+`/dashboard/dashboard.js`, `/dashboard/dashboard.css` (и `/favicon.ico` → 204) — только `GET`, без параметров пути (нет path traversal). Статика
 не требует заголовка браузера, поскольку каркас не содержит данных или токена; все данные запрашиваются JS с заголовком
 `X-API-Key` через `fetch` (`credentials: 'omit'`, `cache: 'no-store'`).
 

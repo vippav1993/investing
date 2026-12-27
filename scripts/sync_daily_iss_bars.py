@@ -1,9 +1,10 @@
 """Daily PIT sync of MOEX ISS daily bars (TQBR), MCFTR index and RUSFAR into PostgreSQL.
 
 Lightweight daily updater (no parquet export, no lockbox writes). Inserts only bars whose
-conservative availability timestamp `available_ts` (18:45 MSK of trade date) has already
-passed relative to DB/server UTC clock, with `ON CONFLICT DO NOTHING`.
-Uses strict TLS (CERT_REQUIRED + hostname check + pinned NUC root) and never disables verification.
+conservative availability timestamp `available_ts` (19:15 MSK of trade date — after official
+main-session auction settlement is published) has already passed relative to DB/server UTC
+clock, with `ON CONFLICT DO NOTHING`. Uses strict TLS (CERT_REQUIRED + hostname check +
+pinned NUC root) and never disables verification.
 """
 
 from __future__ import annotations
@@ -19,14 +20,13 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import bindparam, create_engine, text
 from sqlalchemy.engine import URL, Engine, make_url
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from moex_agent.brokers.tinvest.transport import pinned_root_certificate_pem  # noqa: E402
 from moex_agent.core.determinism import deterministic_uuid  # noqa: E402
 from moex_agent.core.enums import SessionProfileName  # noqa: E402
 from moex_agent.core.time import MSK  # noqa: E402
@@ -37,25 +37,23 @@ from moex_agent.data.iss_phase1 import (  # noqa: E402
     parse_daily_history_rows,
     parse_security_specs,
 )
+from moex_agent.data.iss_tls import build_strict_iss_ssl_context  # noqa: E402
+from moex_agent.data.moex_sectors import UNIVERSE_INDEX_CODE  # noqa: E402
 
 INDEX_HISTORY_SERVICE_PATH = "/iss/history/engines/stock/markets/index/securities/MCFTR.json"
+IMOEX_CALENDAR_HISTORY_PATH = "/iss/history/engines/stock/markets/index/securities/IMOEX.json"
 DEFAULT_NUC_PEM = ROOT / "infra" / "certs" / "russian-trusted-root-ca.crt"
 
 
 def _bar_times(d: date) -> tuple[datetime, datetime, datetime]:
     start_ts = datetime(d.year, d.month, d.day, 7, 0, tzinfo=UTC)
     end_ts = datetime(d.year, d.month, d.day, 15, 40, tzinfo=UTC)
-    return start_ts, end_ts, end_ts + timedelta(minutes=5)
+    avail_ts = datetime(d.year, d.month, d.day, 16, 15, tzinfo=UTC)
+    return start_ts, end_ts, avail_ts
 
 
 def build_verified_ssl_context(nuc_pem_path: Path) -> ssl.SSLContext:
-    ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
-    ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
-    pem = pinned_root_certificate_pem(nuc_pem_path.read_bytes())
-    ctx.load_verify_locations(cadata=pem.decode("ascii"))
-    if ctx.verify_mode != ssl.CERT_REQUIRED or not ctx.check_hostname:
-        raise RuntimeError("TLS context must keep CERT_REQUIRED and check_hostname=True")
-    return ctx
+    return build_strict_iss_ssl_context(nuc_pem_path)
 
 
 def _ensure_instrument(
@@ -207,30 +205,191 @@ def _fetch_main_history_rows(
     )
 
 
+def _is_share_spec_row(s: Mapping[str, Any], *, include_preferred: bool = True) -> bool:
+    if str(s.get("INSTRID")) != "EQIN" or not s.get("SECID"):
+        return False
+    st = s.get("STATUS")
+    if not (st is None or str(st) in ("A", "", "None")):
+        return False
+    raw_type = s.get("SECTYPE")
+    if raw_type is not None and str(raw_type).strip() != "":
+        allowed = ("1", "2") if include_preferred else ("1",)
+        if str(raw_type).strip() not in allowed:
+            return False
+    return True
+
+
+def _dedup_isin_sorted_secids(secids: Iterable[str], isin_by_sec: Mapping[str, str]) -> list[str]:
+    out: list[str] = []
+    seen_isin: set[str] = set()
+    seen_sec: set[str] = set()
+    for sec in sorted(secids):
+        if sec in seen_sec:
+            continue
+        seen_sec.add(sec)
+        isin = isin_by_sec.get(sec, "").strip()
+        if isin and isin in seen_isin:
+            continue
+        if isin:
+            seen_isin.add(isin)
+        out.append(sec)
+    return out
+
+
 def select_eqin_candidates(
     securities_rows: Iterable[Mapping[str, Any]],
     marketdata_rows: Iterable[Mapping[str, Any]],
     *,
     prefilter_n: int,
+    include_preferred: bool = True,
 ) -> list[str]:
-    """Pure filter of pure company stocks (INSTRID == 'EQIN', STATUS == 'A') sorted by VALTODAY.
+    """Pure filter of pure company shares (INSTRID='EQIN', SECTYPE 1/2) sorted by supplied marketdata.
 
-    Funds of money market and ETFs (IFTF, IFAY, IFA1 etc.) are excluded structurally by INSTRID,
-    never by ticker naming guesses.
+    Funds of money market and ETFs (IFTF, IFAY, IFA1 etc.) are excluded structurally by INSTRID
+    and SECTYPE (since 22.06.2026 funds trade on TQBR too), never by ticker naming guesses.
+    Production top-N universe ranking uses official ADV20 instead of live VALTODAY (weekend
+    VALTODAY reflects weekend session turnover and must not drive prefiltering).
     """
     val_by_sec: dict[str, Decimal] = {}
     for m in marketdata_rows:
         raw_v = m.get("VALTODAY")
         val_by_sec[str(m.get("SECID"))] = Decimal(str(raw_v)) if raw_v is not None else Decimal("0")
+    isin_by_sec = {
+        str(s.get("SECID")): str(s.get("ISIN") or "") for s in securities_rows if s.get("SECID")
+    }
     eqin = [
         str(s.get("SECID"))
         for s in securities_rows
-        if str(s.get("INSTRID")) == "EQIN" and str(s.get("STATUS")) == "A" and s.get("SECID")
+        if _is_share_spec_row(s, include_preferred=include_preferred)
     ]
-    eqin_sorted = sorted(set(eqin), key=lambda t: (-val_by_sec.get(t, Decimal("0")), t))
+    dedup = _dedup_isin_sorted_secids(eqin, isin_by_sec)
+    eqin_sorted = sorted(dedup, key=lambda t: (-val_by_sec.get(t, Decimal("0")), t))
     if prefilter_n <= 0:
         return []
     return eqin_sorted[:prefilter_n]
+
+
+def _median_dec(vals: Sequence[Decimal]) -> Decimal:
+    s = sorted(vals)
+    n = len(s)
+    mid = n // 2
+    if n % 2 == 1:
+        return s[mid]
+    return (s[mid - 1] + s[mid]) / Decimal("2")
+
+
+def official_completed_dates(
+    index_rows: Iterable[Mapping[str, Any]], now_utc: datetime
+) -> list[date]:
+    """Official trading dates from IMOEX index history whose main-session bar is available (>=19:15 MSK)."""
+    out: set[date] = set()
+    for r in index_rows:
+        td = r.get("TRADEDATE")
+        if td is None or r.get("CLOSE") is None:
+            continue
+        try:
+            d = date.fromisoformat(str(td)[:10])
+        except ValueError:
+            continue
+        if _bar_times(d)[2] <= now_utc:
+            out.add(d)
+    return sorted(out)
+
+
+def rank_eqin_by_official_adv20(
+    securities_rows: Iterable[Mapping[str, Any]],
+    board_rows_by_date: Mapping[date, Sequence[Mapping[str, Any]]],
+    win_dates: Sequence[date],
+    *,
+    min_active_days: int = 15,
+    include_preferred: bool = True,
+    top_n: int = 100,
+) -> dict[str, Any]:
+    """Exact ADV20 over a FIXED window of official trading dates using session=3 board totals.
+
+    VALUE is summed over the exact official window (missing/suspended days contribute 0 to the
+    numerator, denominator stays len(win_dates)); eligible shares need >= min_active_days
+    active days with VALUE>0 and CLOSE present. Deterministic tie-break by SECID.
+    """
+    if not win_dates:
+        raise ValueError("win_dates must be non-empty")
+    if min_active_days < 1 or min_active_days > len(win_dates):
+        raise ValueError("min_active_days must be in [1, len(win_dates)]")
+
+    sec_list = list(securities_rows)
+    isin_by_sec = {
+        str(s.get("SECID")): str(s.get("ISIN") or "") for s in sec_list if s.get("SECID")
+    }
+    allowed_secids = _dedup_isin_sorted_secids(
+        [
+            str(s.get("SECID"))
+            for s in sec_list
+            if _is_share_spec_row(s, include_preferred=include_preferred)
+        ],
+        isin_by_sec,
+    )
+
+    day_maps: dict[date, dict[str, tuple[Decimal, bool]]] = {}
+    for d in win_dates:
+        dm: dict[str, tuple[Decimal, bool]] = {}
+        for r in board_rows_by_date.get(d, ()):
+            if r.get("TRADINGSESSION") is not None and int(r["TRADINGSESSION"]) != 3:
+                continue
+            sec = str(r.get("SECID") or "")
+            if not sec:
+                continue
+            raw_v = r.get("VALUE")
+            val = Decimal(str(raw_v)) if raw_v is not None else Decimal("0")
+            if val < 0:
+                val = Decimal("0")
+            active = val > 0 and r.get("CLOSE") is not None
+            prev = dm.get(sec)
+            if prev is None or val > prev[0]:
+                dm[sec] = (val, active)
+        day_maps[d] = dm
+
+    n_days = len(win_dates)
+    eligible: list[tuple[Decimal, Decimal, str, int]] = []
+    excluded_under_min = 0
+    for sec in allowed_secids:
+        vals: list[Decimal] = []
+        active_cnt = 0
+        for d in win_dates:
+            row_v = day_maps[d].get(sec)
+            val = row_v[0] if row_v is not None else Decimal("0")
+            vals.append(val)
+            if row_v is not None and row_v[1]:
+                active_cnt += 1
+        mean_adv = sum(vals, Decimal("0")) / Decimal(n_days)
+        med_adv = _median_dec(vals)
+        if active_cnt < min_active_days:
+            excluded_under_min += 1
+            continue
+        if mean_adv <= 0:
+            continue
+        eligible.append((mean_adv, med_adv, sec, active_cnt))
+
+    eligible.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    chosen = [
+        {
+            "secid": sec,
+            "adv_rank": i + 1,
+            "adv20_mean_rub": mean_adv,
+            "adv20_median_rub": med_adv,
+            "active_days_20": active_cnt,
+        }
+        for i, (mean_adv, med_adv, sec, active_cnt) in enumerate(
+            eligible[:top_n] if top_n > 0 else []
+        )
+    ]
+    return {
+        "chosen": chosen,
+        "candidates_eqin_count": len(allowed_secids),
+        "eligible_count": len(eligible),
+        "excluded_under_min_active_count": excluded_under_min,
+        "min_active_days": min_active_days,
+        "window_days": n_days,
+    }
 
 
 def adv20_turnover_from_history(
@@ -289,6 +448,7 @@ def run_sync(
     skipped: dict[str, str] = {}
     raw_cache: dict[str, list[dict[str, Any]]] = {}
     top_eqin_summary: dict[str, Any] = {"enabled": top_eqin > 0, "requested": top_eqin}
+    chosen_auto_list_for_snapshot: list[str] = []
 
     with IssHttpClient(ssl_context=ctx, timeout_s=timeout_s) as client:
         body, ct = client.get_body(
@@ -302,25 +462,49 @@ def run_sync(
         spec_by_ticker = {s.secid: s for s in specs_all}
 
         if top_eqin > 0:
-            pre_n = min(max(top_eqin + 20, top_eqin + top_eqin // 4), 280)
-            mb, mct = client.get_body(
-                "/iss/engines/stock/markets/shares/boards/TQBR/securities.json",
+            cal_from = today_msk - timedelta(days=120)
+            imoex_rows = fetch_all_iss_history_rows(
+                client,
+                IMOEX_CALENDAR_HISTORY_PATH,
                 {
+                    "from": cal_from.isoformat(),
+                    "till": till_date.isoformat(),
                     "iss.meta": "off",
-                    "iss.only": "securities,marketdata",
-                    "securities.columns": "SECID,INSTRID,STATUS",
-                    "marketdata.columns": "SECID,VALTODAY",
                 },
             )
-            sec_md = parse_iss_block(mb, mct, "securities")
-            md_rows = parse_iss_block(mb, mct, "marketdata")
-            cands = select_eqin_candidates(sec_md, md_rows, prefilter_n=pre_n)
-            fetch_set = sorted(set(cands) | set(clean))
+            comp_dates = official_completed_dates(imoex_rows, now_utc)
+            win_dates = comp_dates[-20:]
+            if len(win_dates) < 20:
+                raise IssProtocolError(
+                    "EQIN_ADV20_WINDOW_TOO_SHORT",
+                    f"Only {len(win_dates)} official completed dates available for ADV20 window",
+                )
+            board_by_date: dict[date, list[dict[str, Any]]] = {}
+            s3_path = f"/iss/history/engines/stock/markets/shares/sessions/3/boards/{class_code}/securities.json"
+            for wd in win_dates:
+                board_by_date[wd] = fetch_all_iss_history_rows(
+                    client,
+                    s3_path,
+                    {"date": wd.isoformat(), "iss.meta": "off"},
+                )
+            rank_res = rank_eqin_by_official_adv20(
+                spec_rows,
+                board_by_date,
+                win_dates,
+                min_active_days=15,
+                include_preferred=True,
+                top_n=top_eqin,
+            )
+            chosen_items: list[dict[str, Any]] = rank_res["chosen"]
+            chosen_auto = [str(c["secid"]) for c in chosen_items]
+            chosen_auto_list_for_snapshot = chosen_auto
+            fetch_set = sorted(set(chosen_auto) | set(clean))
             fetch_from = min(from_date, today_msk - timedelta(days=45))
-            adv_map: dict[str, Decimal] = {}
-            for t in fetch_set:
+            for t in chosen_auto:
+                if t in raw_cache:
+                    continue
                 try:
-                    h_rows = _fetch_main_history_rows(
+                    raw_cache[t] = _fetch_main_history_rows(
                         client,
                         board_id=class_code,
                         ticker=t,
@@ -329,30 +513,35 @@ def run_sync(
                     )
                 except IssProtocolError as exc:
                     skipped[t] = (
-                        f"ISS history fetch error during top-EQIN ranking: {str(exc)[:200]}"
+                        f"ISS history fetch error during top-EQIN prefetch: {str(exc)[:200]}"
                     )
-                    continue
-                raw_cache[t] = h_rows
-                adv_v, _ = adv20_turnover_from_history(h_rows)
-                if adv_v is not None:
-                    adv_map[t] = adv_v
-            ranked_eqin = sorted(adv_map.items(), key=lambda kv: (-kv[1], kv[0]))[:top_eqin]
-            chosen_auto = [t for t, _ in ranked_eqin]
-            clean = sorted(set(clean) | set(chosen_auto))
+            clean = fetch_set
             top_eqin_summary.update(
                 {
-                    "candidates_evaluated": len(fetch_set),
+                    "candidates_evaluated": rank_res["candidates_eqin_count"],
+                    "eligible_count": rank_res["eligible_count"],
+                    "excluded_under_min_active_count": rank_res["excluded_under_min_active_count"],
+                    "min_active_days_required": 15,
+                    "window_start": win_dates[0].isoformat(),
+                    "window_end": win_dates[-1].isoformat(),
                     "selected_count": len(chosen_auto),
                     "selected_tickers": chosen_auto,
                     "min_selected_adv20_mln_rub": (
-                        str((ranked_eqin[-1][1] / Decimal("1000000")).quantize(Decimal("0.01")))
-                        if ranked_eqin
+                        format(
+                            (chosen_items[-1]["adv20_mean_rub"] / Decimal("1000000")).quantize(
+                                Decimal("0.01")
+                            ),
+                            "f",
+                        )
+                        if chosen_items
                         else None
                     ),
                     "note_ru": (
-                        "Выборка INSTRID == 'EQIN' и STATUS == 'A' (только акции компаний, без БПИФ и фондов "
-                        "денежного рынка), рейтинг по среднему денежному обороту VALUE основной сессии "
-                        "за последние 20 торговых сессий из ISS history (tradingsession=1). "
+                        "Выборка INSTRID == 'EQIN', SECTYPE in ('1','2') и активный статус (без БПИФ и паёв фондов "
+                        "денежного рынка на TQBR с 22.06.2026), дедуп по ISIN. ADV20 — средний официальный денежный "
+                        "оборот дня (ISS session=3) по ФИКСИРОВАННОМУ окну последних 20 завершённых официальных торговых "
+                        "дней календаря IMOEX с доступностью >= 19:15 МСК, минимум 15 активных дней из 20 (день паузы "
+                        "с VALUE=0 входит в знаменатель 20). Живой VALTODAY текущего/выходного дня в отборе не используется. "
                         "Явно переданные в --tickers бумаги добавляются объединением."
                     ),
                 }
@@ -449,6 +638,51 @@ def run_sync(
                         else None
                     ),
                 }
+
+        if top_eqin > 0 and chosen_auto_list_for_snapshot:
+            with engine.begin() as conn:
+                m_inst_rows = (
+                    conn.execute(
+                        text(
+                            "SELECT instrument_uid, ticker FROM instruments"
+                            " WHERE class_code = :cc AND ticker IN :ts"
+                        ).bindparams(bindparam("ts", expanding=True)),
+                        {"cc": class_code, "ts": chosen_auto_list_for_snapshot},
+                    )
+                    .mappings()
+                    .all()
+                )
+                m_snap_rows = [
+                    {
+                        "ic": UNIVERSE_INDEX_CODE,
+                        "uid": str(r["instrument_uid"]),
+                        "t": str(r["ticker"]),
+                        "ef": today_msk,
+                        "et": today_msk + timedelta(days=1),
+                        "src": "MOEX_ISS_EQIN_ADV20_SYNC",
+                        "av": now_utc,
+                    }
+                    for r in m_inst_rows
+                ]
+                snap_res = (
+                    conn.execute(
+                        text(
+                            "INSERT INTO index_constituents_history (index_code, instrument_uid,"
+                            " ticker, effective_from, effective_to, weight, source, available_ts)"
+                            " VALUES (:ic, :uid, :t, :ef, :et, NULL, :src, :av)"
+                            " ON CONFLICT DO NOTHING"
+                        ),
+                        m_snap_rows,
+                    )
+                    if m_snap_rows
+                    else None
+                )
+                top_eqin_summary["universe_snapshot_tickers"] = len(m_snap_rows)
+                top_eqin_summary["universe_snapshot_rows_inserted"] = int(
+                    snap_res.rowcount
+                    if snap_res is not None and snap_res.rowcount is not None
+                    else 0
+                )
 
         mcftr_rows = _fetch_mcftr_bars(client, from_date, till_date)
         m_params: list[dict[str, Any]] = []

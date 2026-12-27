@@ -15,6 +15,13 @@ from uuid import UUID
 from sqlalchemy import bindparam, text
 from sqlalchemy.engine import Connection, Engine
 
+from moex_agent.analytics.cross_sectional_factors import (
+    FACTOR_METHODOLOGY_RU,
+    build_cash_hurdle,
+    build_plan_cash_compare,
+    compute_cross_sectional_factors,
+    summarize_sector_concentration,
+)
 from moex_agent.analytics.market import (
     INDICATOR_WARMUP_BARS,
     MarketBarInput,
@@ -74,6 +81,10 @@ from moex_agent.data.corporate_calendar import (
     dividend_three_dates,
     main_sessions_between,
     official_moex_holiday_overrides_2026_2027,
+)
+from moex_agent.data.moex_sectors import (
+    SECTOR_LABEL_BY_CODE,
+    UNIVERSE_INDEX_CODE,
 )
 from moex_agent.strategies.features import TotalReturnAdjustment
 
@@ -595,6 +606,8 @@ def _dividend_window_for_instrument(
     ca_rows: Sequence[Mapping[str, Any]],
     sessions_map: Sequence[SessionSettlement],
     today_msk: date,
+    *,
+    total_known_events: int | None = None,
 ) -> DividendWindowInput:
     """Pick nearest upcoming dividend for veto windows (or report already-ex status)."""
     dedup: dict[Any, Mapping[str, Any]] = {}
@@ -673,6 +686,11 @@ def _dividend_window_for_instrument(
         source_status_ru=(
             "В corporate_actions нет записей о ближайших отсечках этой бумаги (выплат нет в окне либо синхронизация "
             "дивидендов ещё не запускалась) — вето по дивидендам не ставилось, перед сделкой сверьте календарь эмитента"
+            + (
+                "; по эмитенту в БД нет ни одной записи дивидендов за всю историю — риск непокрытого дивидендного фида повышен"
+                if total_known_events == 0
+                else ""
+            )
         ),
     )
 
@@ -732,22 +750,103 @@ def _query_market_scanner(conn: Connection, as_of: datetime) -> dict[str, Any]:
 
     observed_main_dates: set[date] = {st.astimezone(MSK).date() for st in m_st_sorted}
 
-    inst_rows = (
+    u_snap_rows = (
         conn.execute(
             text(
-                "SELECT instrument_uid, ticker FROM instruments"
-                " WHERE class_code = 'TQBR' AND ticker <> 'MCFTR' ORDER BY ticker ASC LIMIT 160"
-            )
+                "SELECT instrument_uid, ticker, available_ts FROM index_constituents_history"
+                " WHERE index_code = :uc AND available_ts <= :now AND available_ts = ("
+                "   SELECT max(available_ts) FROM index_constituents_history"
+                "   WHERE index_code = :uc AND available_ts <= :now"
+                " ) AND ticker <> 'MCFTR' ORDER BY ticker ASC"
+            ),
+            {"uc": UNIVERSE_INDEX_CODE, "now": as_of_utc},
         )
         .mappings()
         .all()
     )
+    inst_rows: list[Mapping[str, Any]]
+    if u_snap_rows:
+        inst_rows = [dict(r) for r in u_snap_rows]
+        universe_source_ru = (
+            "Состав вселенной — последний снимок MOEX_EQIN_TOP100 из index_constituents_history "
+            f"(момент синхронизации {max(to_utc(r['available_ts']) for r in u_snap_rows).isoformat()}, "
+            "по официальному ADV20 session=3 за 20 завершённых торговых дней с минимумом 15 активных дней)."
+        )
+    else:
+        inst_rows = [
+            dict(r)
+            for r in conn.execute(
+                text(
+                    "SELECT instrument_uid, ticker FROM instruments"
+                    " WHERE class_code = 'TQBR' AND ticker <> 'MCFTR' ORDER BY ticker ASC LIMIT 160"
+                )
+            )
+            .mappings()
+            .all()
+        ]
+        universe_source_ru = (
+            "Снимок MOEX_EQIN_TOP100 в БД ещё не записан — используется резервный перечень TQBR из instruments "
+            "(до первого запуска новой синхронизации --top-eqin)."
+        )
     uids = [str(r["instrument_uid"]) for r in inst_rows]
 
     lot_by_uid: dict[str, int] = {}
     adj_by_uid: dict[str, list[TotalReturnAdjustment]] = {u: [] for u in uids}
     split_factors_by_uid: dict[str, list[tuple[date, Decimal]]] = {u: [] for u in uids}
     ca_by_uid: dict[str, list[Mapping[str, Any]]] = {u: [] for u in uids}
+    div_total_by_uid: dict[str, int] = {}
+
+    sector_rows = (
+        conn.execute(
+            text(
+                "SELECT h.index_code, h.ticker, h.effective_from FROM index_constituents_history h"
+                " JOIN (SELECT index_code, MAX(available_ts) AS max_av"
+                "       FROM index_constituents_history WHERE available_ts <= :now GROUP BY index_code) latest"
+                " ON latest.index_code = h.index_code AND latest.max_av = h.available_ts"
+                " WHERE h.index_code IN :codes"
+            ).bindparams(bindparam("codes", expanding=True)),
+            {"codes": list(SECTOR_LABEL_BY_CODE.keys()), "now": as_of_utc},
+        )
+        .mappings()
+        .all()
+    )
+    sector_by_ticker: dict[str, dict[str, Any]] = {}
+    sector_rows_by_code: dict[str, list[Mapping[str, Any]]] = {}
+    for sr0 in sector_rows:
+        sector_rows_by_code.setdefault(str(sr0["index_code"]), []).append(dict(sr0))
+    for code, label in SECTOR_LABEL_BY_CODE.items():
+        for srow in sector_rows_by_code.get(code, []):
+            t = str(srow["ticker"])
+            if code == "MOEXTL":
+                # MOEXTL applied last so its explicit telecom label wins over broader IT index (study convention).
+                sector_by_ticker[t] = {
+                    "sector_ru": label,
+                    "sector_index_code": code,
+                    "sector_snapshot_date": srow["effective_from"],
+                }
+            elif t not in sector_by_ticker:
+                sector_by_ticker[t] = {
+                    "sector_ru": label,
+                    "sector_index_code": code,
+                    "sector_snapshot_date": srow["effective_from"],
+                }
+
+    rusfar_row = (
+        conn.execute(
+            text(
+                "SELECT observation_date, value FROM macro_observations"
+                " WHERE series_code = 'RUSFAR' AND available_ts <= :now AND observation_date <= :today"
+                " ORDER BY observation_date DESC, available_ts DESC LIMIT 1"
+            ),
+            {"now": as_of_utc, "today": today_msk},
+        )
+        .mappings()
+        .first()
+    )
+    cash_hurdle = build_cash_hurdle(
+        _opt_decimal(rusfar_row["value"]) if rusfar_row is not None else None,
+        rusfar_row["observation_date"] if rusfar_row is not None else None,
+    )
 
     if uids:
         param_rows = (
@@ -802,6 +901,23 @@ def _query_market_scanner(conn: Connection, as_of: datetime) -> dict[str, Any]:
             if act_t == "SPLIT" and fac > 0:
                 split_factors_by_uid[u].append((ex_d, fac))
 
+    if uids:
+        dc_rows = (
+            conn.execute(
+                text(
+                    "SELECT instrument_uid, count(*) AS n FROM corporate_actions"
+                    " WHERE instrument_uid IN :uids AND action_type = 'DIVIDEND'"
+                    " AND available_ts <= :now GROUP BY instrument_uid"
+                ).bindparams(bindparam("uids", expanding=True)),
+                {"uids": uids, "now": as_of_utc},
+            )
+            .mappings()
+            .all()
+        )
+        for dcr in dc_rows:
+            div_total_by_uid[str(dcr["instrument_uid"])] = int(dcr["n"])
+
+    if uids:
         min_d = today_msk - timedelta(days=45)
         ca_rows = (
             conn.execute(
@@ -862,6 +978,8 @@ def _query_market_scanner(conn: Connection, as_of: datetime) -> dict[str, Any]:
                 bars_by_uid[u][st] = dict(br)
 
     items: list[dict[str, Any]] = []
+    bars_for_factors: dict[str, list[dict[str, Any]]] = {}
+    div_source_by_ticker: dict[str, str] = {}
     skipped_warmup = 0
     skipped_data_errors = 0
     for inst in inst_rows:
@@ -935,7 +1053,10 @@ def _query_market_scanner(conn: Connection, as_of: datetime) -> dict[str, Any]:
                     "(дивиденды не выдумываются; скорректируются после загрузки факторов корпоративных действий)"
                 )
             div_win = _dividend_window_for_instrument(
-                ca_by_uid.get(uid, []), sessions_map, today_msk
+                ca_by_uid.get(uid, []),
+                sessions_map,
+                today_msk,
+                total_known_events=int(div_total_by_uid.get(uid, 0)),
             )
             row = _build_scanner_row(
                 uid,
@@ -949,6 +1070,13 @@ def _query_market_scanner(conn: Connection, as_of: datetime) -> dict[str, Any]:
                 price_basis_ru=price_basis_ru,
                 n_price_adjustment_events=len(adjs),
             )
+            sec_info = sector_by_ticker.get(ticker)
+            row["sector_ru"] = sec_info["sector_ru"] if sec_info else "прочее"
+            row["sector_index_code"] = sec_info["sector_index_code"] if sec_info else None
+            row["sector_snapshot_date"] = sec_info["sector_snapshot_date"] if sec_info else None
+            row["dividend_events_known_total"] = int(div_total_by_uid.get(uid, 0))
+            div_source_by_ticker[ticker] = div_win.source_status_ru
+            bars_for_factors[ticker] = bars_for_row
             items.append(row)
         except (RegistryDataError, ValueError, ArithmeticError):
             skipped_data_errors += 1
@@ -968,6 +1096,35 @@ def _query_market_scanner(conn: Connection, as_of: datetime) -> dict[str, Any]:
         if isinstance(it.get("indicators"), list) and it["indicators"]:
             it["indicators"][-1] = breadth_card
 
+    factors_map = compute_cross_sectional_factors(bars_for_factors)
+    factor_details_by_ticker: dict[str, dict[str, Any]] = {}
+    for it in items:
+        t = str(it["ticker"])
+        pl = it.get("plan_long")
+        note_close: str | None = None
+        note_pull: str | None = None
+        if isinstance(pl, dict):
+            if isinstance(pl.get("at_close"), dict):
+                note_close = build_plan_cash_compare(pl["at_close"], cash_hurdle)
+            if isinstance(pl.get("on_pullback"), dict):
+                note_pull = build_plan_cash_compare(pl["on_pullback"], cash_hurdle)
+        factor_details_by_ticker[t] = {
+            "factor_moex": factors_map.get(t),
+            "dividend_source_status_ru": div_source_by_ticker.get(t),
+            "plan_cash_note_at_close": note_close,
+            "plan_cash_note_pullback": note_pull,
+        }
+    sector_conc = summarize_sector_concentration(
+        [
+            (
+                str(it.get("sector_ru") or "прочее"),
+                (factors_map.get(str(it["ticker"])) or {}).get("factor_rank"),
+            )
+            for it in items
+        ],
+        top_n=20,
+    )
+
     return {
         "tracked_count": len(items),
         "candidates_in_db": len(inst_rows),
@@ -982,10 +1139,15 @@ def _query_market_scanner(conn: Connection, as_of: datetime) -> dict[str, Any]:
         else None,
         "mcftr_last_close": bm.close.quantize(Decimal("0.01")) if bm.close is not None else None,
         "breadth": breadth,
+        "cash_hurdle": cash_hurdle,
+        "sector_concentration_top20": sector_conc,
+        "factor_methodology_ru": FACTOR_METHODOLOGY_RU,
+        "universe_source_ru": universe_source_ru,
         "calibrated": False,
         "universe_note_ru": (
-            "Охват — топ-100 акций компаний MOEX по денежному обороту основной сессии (INSTRID = EQIN, без фондов "
-            "денежного рынка и БПИФ; плюс индекс полной доходности MCFTR и ставка RUSFAR). "
+            "Охват — топ-100 акций компаний MOEX по официальному ADV20 дневного итога session=3 за 20 завершённых торговых дней "
+            "(INSTRID = EQIN, SECTYPE 1/2, без фондов денежного рынка и БПИФ; плюс индекс полной доходности MCFTR и ставка RUSFAR). "
+            "Строки сканера показывают баллы TA и факторный ранг MOEX внутри этого сечения. "
             "long_score и short_score — независимые баллы согласия признаков 0–100 по модели §5.3 (не сумма 100 и НЕ вероятность прибыли). "
             "Порог ликвидности 100 млн ₽/день даёт вето LOW_LIQUIDITY (балл ≤ 45, метка NO_TRADE (вето)) — часть бумаг хвоста топ-100 "
             "по этому порогу честно отсеивается и показывается внизу списка, а не скрывается. "
@@ -993,6 +1155,7 @@ def _query_market_scanner(conn: Connection, as_of: datetime) -> dict[str, Any]:
             "только аналитический эталон снижения, не ордер. Решения в Decision Track принимает Kimi."
         ),
         "items": items,
+        "factor_details_by_ticker": factor_details_by_ticker,
     }
 
 
@@ -1030,11 +1193,33 @@ def build_scanner_item_payload(context: Mapping[str, Any], ticker: str) -> dict[
             if isinstance(it, Mapping) and str(it.get("ticker", "")).upper() == wanted:
                 found = it
                 break
+    item_out: dict[str, Any] | None = dict(found) if found is not None else None
+    fd = ms_map.get("factor_details_by_ticker")
+    ex = fd.get(wanted) if isinstance(fd, Mapping) else None
+    if item_out is not None and isinstance(ex, Mapping):
+        if ex.get("factor_moex") is not None:
+            item_out["factor_moex"] = ex["factor_moex"]
+        if ex.get("dividend_source_status_ru") is not None:
+            item_out["dividend_source_status_ru"] = ex["dividend_source_status_ru"]
+        pl_raw = item_out.get("plan_long")
+        if isinstance(pl_raw, dict):
+            pl_new = dict(pl_raw)
+            at_c = pl_new.get("at_close")
+            if isinstance(at_c, dict) and ex.get("plan_cash_note_at_close"):
+                at_new = dict(at_c)
+                at_new["cash_hurdle_compare_ru"] = ex["plan_cash_note_at_close"]
+                pl_new["at_close"] = at_new
+            on_p = pl_new.get("on_pullback")
+            if isinstance(on_p, dict) and ex.get("plan_cash_note_pullback"):
+                on_new = dict(on_p)
+                on_new["cash_hurdle_compare_ru"] = ex["plan_cash_note_pullback"]
+                pl_new["on_pullback"] = on_new
+            item_out["plan_long"] = pl_new
     return {
         "as_of": context.get("as_of"),
         "ticker": wanted,
         "found": found is not None,
-        "item": dict(found) if found is not None else None,
+        "item": item_out,
         "mcftr_change_5d_pct": ms_map.get("mcftr_change_5d_pct"),
         "mcftr_change_20d_pct": ms_map.get("mcftr_change_20d_pct"),
     }
@@ -1852,7 +2037,11 @@ class PostgresAnalyticsService:
                         " (SELECT count(*) FROM corporate_actions) AS ca_n,"
                         " (SELECT COALESCE(max(id), 0) FROM corporate_actions) AS ca_max_id,"
                         " (SELECT count(*) FROM instrument_params_history) AS ip_n,"
-                        " (SELECT count(*) FROM instruments) AS inst_n"
+                        " (SELECT count(*) FROM instruments) AS inst_n,"
+                        " (SELECT count(*) FROM index_constituents_history) AS ich_n,"
+                        " (SELECT COALESCE(max(id), 0) FROM index_constituents_history) AS ich_max_id,"
+                        " (SELECT count(*) FROM macro_observations WHERE series_code = 'RUSFAR') AS r_n,"
+                        " (SELECT COALESCE(max(id), 0) FROM macro_observations WHERE series_code = 'RUSFAR') AS r_max_id"
                     )
                 )
                 .mappings()
@@ -1862,6 +2051,8 @@ class PostgresAnalyticsService:
                 f"{scanner_fp_row['bars_n']}:{scanner_fp_row['bars_max_ing']}:"
                 f"{scanner_fp_row['pa_n']}:{scanner_fp_row['pa_max_id']}:"
                 f"{scanner_fp_row['ca_n']}:{scanner_fp_row['ca_max_id']}:"
+                f"{scanner_fp_row['ich_n']}:{scanner_fp_row['ich_max_id']}:"
+                f"{scanner_fp_row['r_n']}:{scanner_fp_row['r_max_id']}:"
                 f"{scanner_fp_row['ip_n']}:{scanner_fp_row['inst_n']}:"
                 f"{to_utc(as_of).astimezone(MSK).date().isoformat()}"
             )

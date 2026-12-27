@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Scheduled analytics job on VPS (cron runs in UTC; main schedule 15:50 UTC = 18:50 MSK after main session):
-#   1) sync completed MOEX ISS daily bars (equities + MCFTR + RUSFAR) into PostgreSQL (PIT available_ts <= now)
+# Scheduled analytics job on VPS (cron runs in UTC; main schedule 16:25 UTC = 19:25 MSK after MOEX clearing 18:50-19:05
+# and conservative bar availability 19:15 MSK so append-only bars carry final main-session close):
+#   1) sync completed MOEX ISS daily bars (equities top-100 by official ADV20 session=3 + MCFTR + RUSFAR)
+#   1b) sync corporate actions (ISS splits + T-Invest dividends, PIT factors)
+#   1c) sync MOEX sector index compositions (ISS analytics -> index_constituents_history append-only)
 #   2) build daily paper report (JSON + Markdown) for report day in Europe/Moscow + Telegram digest
 #      REPORT_DATE_MODE=today (default, post-close main-session digest) | yesterday (full closed calendar day)
 #      REPORT_DATE=YYYY-MM-DD overrides both when explicitly set
@@ -25,9 +28,10 @@ SEND_DAILY_TELEGRAM="${SEND_DAILY_TELEGRAM:-1}"
 REPORT_DATE_MODE="${REPORT_DATE_MODE:-today}"
 FORCE_WEEKLY_REPORT="${FORCE_WEEKLY_REPORT:-0}"
 RUN_DETERMINISTIC_RUBRIC="${RUN_DETERMINISTIC_RUBRIC:-0}"
-# Wide market monitoring universe: top-100 pure MOEX equities (INSTRID == 'EQIN') by 20-session main-session turnover VALUE.
-# Explicit list is a baseline/fallback; --top-eqin also re-ranks dynamically by current ISS turnover VALUE so liquidity rotation is tracked.
-# 420 calendar days (~285 trading bars) provide warmup for SMA200, ROC60 and Ichimoku(9,26,52) (% stocks above MA200).
+# Wide market monitoring universe: top-100 pure MOEX company shares (INSTRID='EQIN', SECTYPE in 1/2, dedup by ISIN)
+# by official day turnover VALUE (session=3) ADV20 over fixed last 20 completed official trading dates (>=15 active days).
+# Explicit list is added by union for continuity; --top-eqin 100 selects exact top-100 and records MOEX_EQIN_TOP100 snapshot.
+# 420 calendar days (~285 trading bars) provide warmup for SMA200, mom_126 and Ichimoku(9,26,52) (% stocks above MA200).
 MONITOR_TICKERS="${MONITOR_TICKERS:-GAZP,SBER,LKOH,YDEX,T,VKCO,PLZL,NVTK,OZON,VTBR,SMLT,ROSN,GMKN,X5,TATN,CNRU,MGNT,ALRS,SNGSP,MAGN,AFLT,CHMF,POSI,TRNFP,RUAL,AFKS,NLMK,SVCB,MOEX,PHOR,SBERP,MTSS,IRAO,SPBE,HYDR,SNGS,TATNP,HEAD,DOMRF,FIXR,SIBN,RAGR,MTLR,TRMK,FLOT,RTKM,LSRG,FEES,FESH,WUSH,SOFL,SGZH,ASTR,RNFT,LENT,VSEH,IVAT,DELI,BSPB,ENPG,SELG,CBOM,UPRO,BELU,RENI,MDMG,PRMD,UGLD,BANEP,SFIN,OZPH,MBNK,AQUA,UWGN,RASP,MTLRP,DATA,BAZA,MVID,GLRX,NMTP,LSNGP,MSNG,RTKMP,BTBR,ETLN,UNAC,MRKC,IRKT,MRKV,MSRS,MRKP,MGKL,DIAS,MRKU,TGKA,LEAS,GEMC,KMAZ,BANE}"
 TOP_EQIN_N="${TOP_EQIN_N:-100}"
 MONITOR_DAYS_BACK="${MONITOR_DAYS_BACK:-420}"
@@ -55,6 +59,12 @@ fi
 echo "=== [$(date -u +%FT%TZ)] step 1b/4: sync corporate actions (splits ISS + dividends T-Invest read-only, PIT price factors) ==="
 if ! docker compose run --rm --no-deps -T app python scripts/sync_corporate_actions.py < /dev/null; then
   echo "STEP 1b FAILED (corporate actions sync)" >&2
+  RC_ALL=1
+fi
+
+echo "=== [$(date -u +%FT%TZ)] step 1c/4: sync MOEX sector index members (ISS analytics) ==="
+if ! docker compose run --rm --no-deps -T app python scripts/sync_moex_sectors.py < /dev/null; then
+  echo "STEP 1c FAILED (MOEX sectors sync)" >&2
   RC_ALL=1
 fi
 

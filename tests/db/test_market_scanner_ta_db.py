@@ -528,3 +528,121 @@ def test_run_corporate_sync_script_under_nosuperuser_idempotent(
     items = ctx["market_scanner"]["items"]
     sber_item = next(it for it in items if it["ticker"] == "SBER")
     assert "TOTAL_RETURN" in sber_item["price_basis_ru"]
+
+
+def test_scanner_universe_snapshot_sectors_rusfar_and_factors_db(app_engine: Engine) -> None:
+    end_d = date(2026, 12, 25)
+    dates = _weekdays_ending(end_d, 260)
+    closes_a = [Decimal("100") + Decimal("0.4") * i for i in range(260)]
+    closes_b = [Decimal("50") + Decimal("0.1") * i for i in range(260)]
+    closes_c = [Decimal("70") + Decimal("0.05") * i for i in range(260)]
+    av_snap = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+    with app_engine.begin() as conn:
+        _seed_instrument_and_bars(
+            conn, uid="uid-sec1", ticker="SECONE", closes=closes_a, dates=dates
+        )
+        _seed_instrument_and_bars(
+            conn, uid="uid-sec2", ticker="SECTWO", closes=closes_b, dates=dates
+        )
+        _seed_instrument_and_bars(
+            conn, uid="uid-sec3", ticker="SECTTHREE", closes=closes_c, dates=dates
+        )
+
+        # Universe snapshot includes only SECONE and SECTWO (SECTTHREE exists in instruments but not in snapshot).
+        u_rows = [
+            {
+                "ic": "MOEX_EQIN_TOP100",
+                "uid": uid,
+                "t": t,
+                "ef": date(2026, 12, 26),
+                "et": date(2026, 12, 27),
+                "src": "MOEX_ISS_EQIN_ADV20_SYNC",
+                "av": av_snap,
+            }
+            for uid, t in (("uid-sec1", "SECONE"), ("uid-sec2", "SECTWO"))
+        ]
+        conn.execute(
+            text(
+                "INSERT INTO index_constituents_history (index_code, instrument_uid, ticker,"
+                " effective_from, effective_to, weight, source, available_ts)"
+                " VALUES (:ic, :uid, :t, :ef, :et, NULL, :src, :av) ON CONFLICT DO NOTHING"
+            ),
+            u_rows,
+        )
+        # Sectors: SECONE in MOEXFN (финансы) and also in stale MOEXTL (телеком) -> MOEXFN must win.
+        sec_rows = [
+            {"ic": "MOEXFN", "uid": "uid-sec1", "t": "SECONE", "w": Decimal("5"), "av": av_snap},
+            {"ic": "MOEXTL", "uid": "uid-sec1", "t": "SECONE", "w": Decimal("1"), "av": av_snap},
+            {"ic": "MOEXOG", "uid": "uid-sec2", "t": "SECTWO", "w": Decimal("3"), "av": av_snap},
+        ]
+        conn.execute(
+            text(
+                "INSERT INTO index_constituents_history (index_code, instrument_uid, ticker,"
+                " effective_from, effective_to, weight, source, available_ts)"
+                " VALUES (:ic, :uid, :t, DATE '2026-12-26', DATE '2026-12-27', :w,"
+                " 'MOEX_ISS_ANALYTICS_SECTOR', :av) ON CONFLICT DO NOTHING"
+            ),
+            sec_rows,
+        )
+        # RUSFAR: real past available 13.5 and future-available 99.9 (must not be used).
+        conn.execute(
+            text(
+                "INSERT INTO macro_observations (series_code, observation_date, available_ts, value,"
+                " unit, source) VALUES ('RUSFAR', DATE '2026-12-25', :av_ok, 13.5,"
+                " 'PERCENT_ANNUAL', 'ISS')"
+            ),
+            {"av_ok": datetime(2026, 12, 25, 17, 0, tzinfo=UTC)},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO macro_observations (series_code, observation_date, available_ts, value,"
+                " unit, source) VALUES ('RUSFAR', DATE '2026-12-25', :av_fut, 99.9,"
+                " 'PERCENT_ANNUAL', 'ISS_FUT')"
+            ),
+            {"av_fut": datetime(2026, 12, 30, 17, 0, tzinfo=UTC)},
+        )
+
+    svc = PostgresAnalyticsService(app_engine)
+    ctx = asyncio.run(svc.get_context())
+    ms = ctx["market_scanner"]
+    items = ms["items"]
+    assert ms["candidates_in_db"] == 2
+    assert sorted(it["ticker"] for it in items) == ["SECONE", "SECTWO"]
+    assert "MOEX_EQIN_TOP100" in ms["universe_source_ru"]
+
+    by_t = {it["ticker"]: it for it in items}
+    # MOEXTL applied last overwrites (explicit telecom label wins over overlapping broader index).
+    assert by_t["SECONE"]["sector_ru"] == "телеком"
+    assert by_t["SECONE"]["sector_index_code"] == "MOEXTL"
+    assert by_t["SECTWO"]["sector_ru"] == "нефтегаз"
+
+    ch = ms["cash_hurdle"]
+    assert ch["rate_pct"] is not None
+    assert Decimal(str(ch["rate_pct"])) == Decimal("13.5")
+    assert ch["cash_7d_pct"] is not None and Decimal(str(ch["cash_7d_pct"])) > Decimal("0")
+    assert ch["observation_date"] == "2026-12-25"
+
+    fd = ms["factor_details_by_ticker"]
+    for it in items:
+        fm = fd[it["ticker"]]["factor_moex"]
+        assert fm is not None and fm["eligible"] is True
+        assert fm["factor_rank"] in (1, 2)
+        assert fm["factor_score"] is not None
+        assert fm["mom_126_pct"] is not None and fm["mom_252_pct"] is not None
+        assert fm["amihud_exact_days"] == 20 and fm["amihud_bps_per_mln"] is not None
+    assert {
+        fd["SECONE"]["factor_moex"]["factor_rank"],
+        fd["SECTWO"]["factor_moex"]["factor_rank"],
+    } == {1, 2}
+    assert ms["sector_concentration_top20"] is not None
+    json.dumps(ctx, ensure_ascii=False)
+
+    from moex_agent.analytics.service import build_scanner_item_payload
+
+    merged = build_scanner_item_payload(ctx, "SECONE")
+    assert merged["found"] is True
+    assert merged["item"]["factor_moex"]["factor_rank"] in (1, 2)
+    assert len(merged["item"]["indicators"]) == 20
+    assert (
+        "factor_moex" not in by_t["SECONE"]
+    )  # cached context item not mutated by item payload helper

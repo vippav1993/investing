@@ -109,6 +109,14 @@
                 <option value="vol_spike">Всплеск объёма (RVOL ≥ 1,3×)</option>
                 <option value="squeeze">Сжатие волатильности (TTM squeeze или перцентиль BB &lt; 20)</option>
                 <option value="vetoed">Под вето (ликвидность или дивидендное окно)</option>
+                <option value="div_verified">С историей дивидендов в БД (есть записи выплат)</option>
+              </select>
+            </label>
+            <label>Сортировка
+              <select id="scanner-sort-mode">
+                <option value="">По баллу TA / вето (серверный порядок)</option>
+                <option value="factor_moex">По факторному рангу MOEX</option>
+                <option value="sector">По сектору, внутри сектора по фактору</option>
               </select>
             </label>
             <label>Бумага для детальной карточки

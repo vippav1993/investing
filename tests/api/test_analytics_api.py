@@ -282,6 +282,16 @@ def test_dashboard_static_routes_csp_and_no_secrets_or_unsafe_dom() -> None:
         assert (
             "Дивиденды: проверенный статус ВОСА" in js and "Настроение брокеров (не ДОХОДЪ)" in js
         )
+        css = client.get("/dashboard/dashboard.css").text
+        for fn_name in (
+            "buildScannerSortTh",
+            "toggleScannerSort",
+            "compareScannerSortItems",
+            "scannerSortKey",
+        ):
+            assert f"function {fn_name}(" in js
+        assert '"aria-sort"' in js and "th-sort-btn" in js and "scannerSortCol" in js
+        assert ".th-sort-btn" in css and ".th-sort-arrow" in css
 
         for bad_path in ("/dashboard/other.js", "/dashboard/static/main.py"):
             assert client.get(bad_path).status_code == 404

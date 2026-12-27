@@ -69,6 +69,8 @@
     scenarioChartLoading: {},
     lastScenarioDetailSig: null,
     scannerSelectedTicker: null,
+    scannerSortCol: null,
+    scannerSortDir: "desc",
     fundCardCache: {},
     fundCardLoading: {},
     autoRefreshEnabled: true,
@@ -1411,6 +1413,118 @@
     });
   }
 
+  function scannerSortColumnMeta(colKey) {
+    const map = {
+      ticker: { label: "Тикер / дата / сектор", defaultDir: "asc" },
+      price: { label: "Цена ОС", defaultDir: "desc" },
+      change20: { label: "Ход (скорр.)", defaultDir: "desc" },
+      adx: { label: "Тренд / ADX", defaultDir: "desc" },
+      rsi: { label: "RSI(14)", defaultDir: "desc" },
+      rvol: { label: "RVOL / CMF", defaultDir: "desc" },
+      rs: { label: "RS к MCFTR 20д", defaultDir: "desc" },
+      score_ls: { label: "Score L / S", defaultDir: "desc" },
+      factor: { label: "Фактор MOEX", defaultDir: "asc" },
+      label: { label: "Метка Long", defaultDir: "asc" }
+    };
+    return Object.prototype.hasOwnProperty.call(map, colKey) ? map[colKey] : null;
+  }
+
+  function toggleScannerSort(colKey, defaultDir) {
+    if (state.scannerSortCol === colKey) {
+      state.scannerSortDir = state.scannerSortDir === "asc" ? "desc" : "asc";
+    } else {
+      state.scannerSortCol = colKey;
+      state.scannerSortDir = defaultDir === "asc" ? "asc" : "desc";
+    }
+    const sm = $("scanner-sort-mode");
+    if (sm) sm.value = "";
+    renderMarketScanner();
+  }
+
+  function buildScannerSortTh(colKey, label, defaultDir, hint) {
+    const th = el("th");
+    const isActive = state.scannerSortCol === colKey;
+    th.setAttribute("aria-sort", isActive ? (state.scannerSortDir === "asc" ? "ascending" : "descending") : "none");
+    const btn = el("button", "th-sort-btn");
+    btn.type = "button";
+    btn.setAttribute("data-sort-col", colKey);
+    let title = String(hint || "") + " — ";
+    if (isActive) {
+      title += "сейчас " + (state.scannerSortDir === "asc" ? "по возрастанию; нажмите — по убыванию" : "по убыванию; нажмите — по возрастанию");
+    } else {
+      title += "нажмите для сортировки (" + (defaultDir === "asc" ? "по возрастанию" : "по убыванию") + ")";
+    }
+    btn.title = title;
+    btn.setAttribute("aria-label", String(label) + ". " + title);
+    btn.appendChild(el("span", null, label));
+    const arrowCls = isActive ? "th-sort-arrow th-sort-arrow-active" : "th-sort-arrow";
+    const arrowTxt = isActive ? (state.scannerSortDir === "asc" ? "↑" : "↓") : "↕";
+    btn.appendChild(el("span", arrowCls, arrowTxt));
+    btn.addEventListener("click", function () {
+      toggleScannerSort(colKey, defaultDir);
+    });
+    th.appendChild(btn);
+    return th;
+  }
+
+  function scannerLabelRank(it) {
+    const lbl = String(it.label_long_ru || "");
+    if (lbl.indexOf("A:") === 0) return 1;
+    if (lbl.indexOf("B:") === 0) return 2;
+    if (lbl.indexOf("WATCH") === 0) return 3;
+    if (lbl.indexOf("Нет преимущества") === 0) return 4;
+    return 5;
+  }
+
+  function scannerSortKey(it, col) {
+    if (col === "price") return numOrNull(it.price);
+    if (col === "change20") return numOrNull(it.change_20d_pct);
+    if (col === "adx") return numOrNull(it.adx14);
+    if (col === "rsi") return numOrNull(it.rsi14);
+    if (col === "rvol") return numOrNull(it.volume_ratio_20d);
+    if (col === "rs") return numOrNull(it.rs_vs_mcftr_20d_pct);
+    if (col === "score_ls") return numOrNull(it.long_score);
+    if (col === "factor") return it.factor_moex ? numOrNull(it.factor_moex.factor_rank) : null;
+    if (col === "label") return scannerLabelRank(it);
+    return null;
+  }
+
+  function compareScannerSortItems(a, b, col, dir) {
+    if (col === "ticker") {
+      const ct = String(a.ticker || "").localeCompare(String(b.ticker || ""));
+      return dir === "asc" ? ct : -ct;
+    }
+    const va = scannerSortKey(a, col);
+    const vb = scannerSortKey(b, col);
+    const na = typeof va === "number" && isFinite(va);
+    const nb = typeof vb === "number" && isFinite(vb);
+    if (na && nb && va !== vb) {
+      return dir === "asc" ? (va - vb) : (vb - va);
+    }
+    if (na && !nb) return -1;
+    if (!na && nb) return 1;
+    if (col === "change20") {
+      const c5a = numOrNull(a.change_5d_pct);
+      const c5b = numOrNull(b.change_5d_pct);
+      const n5a = c5a === null ? 0 : c5a;
+      const n5b = c5b === null ? 0 : c5b;
+      if (n5a !== n5b) return n5b - n5a;
+    }
+    if (col === "factor") {
+      const fsa = a.factor_moex ? numOrNull(a.factor_moex.factor_score) : null;
+      const fsb = b.factor_moex ? numOrNull(b.factor_moex.factor_score) : null;
+      const fa = fsa === null ? -1 : fsa;
+      const fb = fsb === null ? -1 : fsb;
+      if (fa !== fb) return fb - fa;
+    }
+    const sa = numOrNull(a.long_score);
+    const sb = numOrNull(b.long_score);
+    const la = sa === null ? -1 : sa;
+    const lb = sb === null ? -1 : sb;
+    if (la !== lb) return lb - la;
+    return String(a.ticker || "").localeCompare(String(b.ticker || ""));
+  }
+
   function renderMarketScanner() {
     const host = $("market-scanner-panel");
     const noteNode = $("market-scanner-note");
@@ -1484,7 +1598,9 @@
     });
 
     const sortMode = $("scanner-sort-mode").value;
-    if (sortMode === "fund_score") {
+    if (state.scannerSortCol) {
+      filtered.sort((a, b) => compareScannerSortItems(a, b, state.scannerSortCol, state.scannerSortDir));
+    } else if (sortMode === "fund_score") {
       filtered.sort((a, b) => {
         const fa = a.fund_sent && a.fund_sent.fund_score !== null && a.fund_sent.fund_score !== undefined ? Number(a.fund_sent.fund_score) : -1;
         const fb = b.fund_sent && b.fund_sent.fund_score !== null && b.fund_sent.fund_score !== undefined ? Number(b.fund_sent.fund_score) : -1;
@@ -1616,12 +1732,32 @@
         btn
       ];
     });
-    host.appendChild(
-      buildRichTable(
-        ["Тикер / дата / сектор", "Цена ОС", "Ход (скорр.)", "Тренд / ADX", "RSI(14)", "RVOL / CMF", "RS к MCFTR 20д", "Score L / S", "Фактор MOEX", "Метка Long", "Карточка"],
-        rows
-      )
-    );
+    if (state.scannerSortCol) {
+      const activeMeta = scannerSortColumnMeta(state.scannerSortCol);
+      const dirTxt = state.scannerSortDir === "asc" ? "по возрастанию" : "по убыванию";
+      host.appendChild(
+        el(
+          "p",
+          "scope-note",
+          "Сортировка таблицы по колонке «" + (activeMeta ? activeMeta.label : String(state.scannerSortCol)) + "» (" + dirTxt +
+            "). Клик по этому заголовку меняет направление, клик по другому заголовку сортирует по нему. Режимы из списка «Сортировка» выше сбрасывают сортировку по колонке."
+        )
+      );
+    }
+    const headerNodes = [
+      buildScannerSortTh("ticker", "Тикер / дата / сектор", "asc", "Сортировка по тикеру (A→Я / Я→A)"),
+      buildScannerSortTh("price", "Цена ОС", "desc", "Сортировка по цене закрытия основной сессии"),
+      buildScannerSortTh("change20", "Ход (скорр.)", "desc", "Сортировка по ходу за 20 баров на скорректированном ряде (при равенстве — за 5 баров)"),
+      buildScannerSortTh("adx", "Тренд / ADX", "desc", "Сортировка по силе тренда ADX(14)"),
+      buildScannerSortTh("rsi", "RSI(14)", "desc", "Сортировка по RSI(14) — при переключении на возрастание перепроданные будут сверху"),
+      buildScannerSortTh("rvol", "RVOL / CMF", "desc", "Сортировка по относительному объёму RVOL к норме 20 дней"),
+      buildScannerSortTh("rs", "RS к MCFTR 20д", "desc", "Сортировка по относительной силе к MCFTR за 20 баров (п.п.)"),
+      buildScannerSortTh("score_ls", "Score L / S", "desc", "Сортировка по баллу Long (при равенстве — по Short)"),
+      buildScannerSortTh("factor", "Фактор MOEX", "asc", "Сортировка по факторному месту MOEX (по умолчанию №1 сверху)"),
+      buildScannerSortTh("label", "Метка Long", "asc", "Сортировка по классу метки Long (A → B → WATCH → нет преимущества → вето)"),
+      "Карточка"
+    ];
+    host.appendChild(buildRichTable(headerNodes, rows));
 
     renderSectorFundMedians(host, ms);
 
@@ -3232,7 +3368,10 @@
     const table = el("table", "data-table");
     const thead = el("thead");
     const htr = el("tr");
-    headers.forEach((h) => htr.appendChild(el("th", null, h)));
+    headers.forEach((h) => {
+      if (h && typeof h === "object" && h.nodeType === 1) htr.appendChild(h);
+      else htr.appendChild(el("th", null, h));
+    });
     thead.appendChild(htr);
     table.appendChild(thead);
     const tbody = el("tbody");
@@ -5050,6 +5189,7 @@
       renderMarketScanner();
     });
     $("scanner-sort-mode").addEventListener("change", function () {
+      state.scannerSortCol = null;
       renderMarketScanner();
     });
     $("scanner-ticker-select").addEventListener("change", function () {

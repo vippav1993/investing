@@ -766,6 +766,49 @@ html, body {
   white-space: nowrap;
 }
 
+.data-table th .th-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.data-table th .th-sort-btn:hover {
+  color: var(--accent);
+}
+
+.data-table th .th-sort-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.data-table th .th-sort-arrow {
+  font-size: 10px;
+  line-height: 1;
+  color: #94a3b8;
+}
+
+.data-table th .th-sort-arrow-active {
+  color: var(--accent);
+  font-weight: 800;
+}
+
+.data-table th[aria-sort="ascending"],
+.data-table th[aria-sort="descending"] {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
 .data-table td {
   padding: 6px 7px;
   border-bottom: 1px solid var(--border);

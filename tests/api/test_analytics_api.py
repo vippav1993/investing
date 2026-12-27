@@ -45,6 +45,7 @@ def test_analytics_routes_are_get_only_and_require_token() -> None:
         "/internal/v1/analytics/market/bars",
         "/internal/v1/analytics/context",
         "/internal/v1/analytics/market/scanner-item",
+        "/internal/v1/analytics/market/fund-card",
         "/internal/v1/analytics/portfolio",
         "/internal/v1/analytics/daily-report",
         "/internal/v1/analytics/scenarios",
@@ -69,6 +70,7 @@ def test_analytics_routes_are_get_only_and_require_token() -> None:
             "/internal/v1/analytics/market/bars?instrument_uid=uid-a",
             "/internal/v1/analytics/context",
             "/internal/v1/analytics/market/scanner-item?ticker=LKOH",
+            "/internal/v1/analytics/market/fund-card?ticker=LKOH",
             "/internal/v1/analytics/portfolio?account_id=ACC1",
             "/internal/v1/analytics/daily-report?account_id=ACC1",
             "/internal/v1/analytics/scenarios",
@@ -97,6 +99,10 @@ def test_analytics_db_unavailable_returns_503_without_secret_leak() -> None:
                 headers=headers,
             ),
             client.get("/internal/v1/analytics/context", headers=headers),
+            client.get(
+                "/internal/v1/analytics/market/fund-card?ticker=LKOH",
+                headers=headers,
+            ),
             client.get(
                 "/internal/v1/analytics/portfolio?account_id=ACC1",
                 headers=headers,
@@ -143,6 +149,8 @@ def test_analytics_query_validation_happens_before_database() -> None:
             "/internal/v1/analytics/daily-report?account_id=ACC1&timezone=NoSuch/Timezone",
             "/internal/v1/analytics/scenarios?limit=0",
             "/internal/v1/analytics/scenarios?limit=201",
+            "/internal/v1/analytics/market/fund-card",
+            "/internal/v1/analytics/market/fund-card?ticker=",
         ]
         for url in bad_urls:
             r = client.get(url, headers=headers)
@@ -260,6 +268,20 @@ def test_dashboard_static_routes_csp_and_no_secrets_or_unsafe_dom() -> None:
         assert "renderMarketScanner" in js and "market_scanner" in js and "ta_overview" in js
         assert "renderScannerDetail" in js and "renderScannerRsAtrMap" in js
         assert "long_score" in js and "short_score" in js and "role_in_ensemble" in js
+        for opt_val in (
+            "fund_confluence",
+            "no_exchange_stress",
+            "no_fund_trap",
+            "fund_score",
+            "mood_ba",
+            "noise_low",
+        ):
+            assert f'value="{opt_val}"' in html
+        assert "/internal/v1/analytics/market/fund-card" in js
+        assert "renderFundCardBlock" in js and "fund_summary_by_ticker" in js
+        assert (
+            "Дивиденды: проверенный статус ВОСА" in js and "Настроение брокеров (не ДОХОДЪ)" in js
+        )
 
         for bad_path in ("/dashboard/other.js", "/dashboard/static/main.py"):
             assert client.get(bad_path).status_code == 404
@@ -539,6 +561,58 @@ def test_context_lightweight_mode_scanner_item_and_gzip(
     assert lw["market_scanner"]["items"] == ["x", {"ticker": "GAZP"}]
     assert weird["market_scanner"]["items"][1] == {"ticker": "GAZP", "indicators": [1]}
     assert build_scanner_item_payload({}, "SBER")["found"] is False
+
+
+def test_fund_card_endpoint_and_lightweight_fund_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from sqlalchemy import create_engine
+
+    from moex_agent.analytics.service import PostgresAnalyticsService, lightweight_context_payload
+
+    app = create_app(_cfg())
+    service: Any = app.state.analytics_service
+
+    async def fake_fund_card(ticker: str) -> dict[str, Any]:
+        return {
+            "ticker": ticker.strip().upper(),
+            "found": True,
+            "fund_regime": {"code": "MIXED_FUND"},
+        }
+
+    monkeypatch.setattr(service, "get_fund_card", fake_fund_card)
+
+    with TestClient(app) as client:
+        headers = {"X-API-Key": TOKEN}
+        assert client.get("/internal/v1/analytics/market/fund-card?ticker=LKOH").status_code == 401
+        r_ok = client.get("/internal/v1/analytics/market/fund-card?ticker=LKOH", headers=headers)
+        assert r_ok.status_code == 200
+        assert r_ok.json()["ticker"] == "LKOH" and r_ok.json()["found"] is True
+        r_422 = client.get("/internal/v1/analytics/market/fund-card?ticker=", headers=headers)
+        assert r_422.status_code == 422
+
+    eng = create_engine("postgresql+psycopg://u:p@127.0.0.1:1/unused?connect_timeout=1")
+    try:
+        svc = PostgresAnalyticsService(eng, load_default_paper_acceptance=False)
+
+        for bad in ("", "   "):
+            with pytest.raises(ValueError):
+                asyncio.run(svc.get_fund_card(bad))
+    finally:
+        eng.dispose()
+
+    ctx_fund = {
+        "market_scanner": {
+            "items": [{"ticker": "LKOH", "indicators": [1]}],
+            "fund_summary_by_ticker": {"LKOH": {"available": True, "fund_score": "61.0"}},
+            "fund_overview": {"confluence_count": 3},
+        }
+    }
+    lw_f = lightweight_context_payload(ctx_fund)
+    assert lw_f["market_scanner"]["fund_overview"] == {"confluence_count": 3}
+    assert lw_f["market_scanner"]["fund_summary_by_ticker"]["LKOH"]["fund_score"] == "61.0"
 
 
 def test_dashboard_variant_b_terminal_tabs_and_workspace_present() -> None:

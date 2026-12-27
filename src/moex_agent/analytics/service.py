@@ -6,7 +6,7 @@ import re
 from bisect import bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -21,6 +21,16 @@ from moex_agent.analytics.cross_sectional_factors import (
     build_plan_cash_compare,
     compute_cross_sectional_factors,
     summarize_sector_concentration,
+)
+from moex_agent.analytics.fund_sentiment import (
+    build_fund_card_detail,
+    compute_fund_indexes,
+    compute_live_exchange_metrics,
+    compute_live_mood,
+    compute_live_valuation,
+    compute_peer_pool_summary,
+    load_fund_snapshot,
+    summarize_card_core,
 )
 from moex_agent.analytics.market import (
     INDICATOR_WARMUP_BARS,
@@ -719,6 +729,158 @@ def _total_return_factors_for_dates(
     return out
 
 
+_FUND_SOURCE_TAG = "MOEX_ISS_SITENEWS"
+
+
+def _load_fund_snapshot_safe() -> tuple[dict[str, Any], bool]:
+    try:
+        return load_fund_snapshot(), True
+    except (OSError, ValueError):
+        return {"as_of_date": None, "price_ref_date": None, "cards": {}}, False
+
+
+def _snap_date(value: Any) -> date | None:
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str) and value:
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _query_exchange_doc_rows(
+    conn: Connection, as_of_utc: datetime, today_msk: date
+) -> list[dict[str, Any]]:
+    from_ts = datetime.combine(today_msk - timedelta(days=30), time.min, tzinfo=MSK).astimezone(UTC)
+    rows = (
+        conn.execute(
+            text(
+                "SELECT title, source_url, published_ts, tickers, metadata FROM documents"
+                " WHERE source = :src AND available_ts <= :now"
+                " AND published_ts >= :from_ts AND published_ts <= :now"
+                " ORDER BY published_ts DESC"
+            ),
+            {"src": _FUND_SOURCE_TAG, "now": as_of_utc, "from_ts": from_ts},
+        )
+        .mappings()
+        .all()
+    )
+    return [dict(r) for r in rows]
+
+
+def _query_cash_hurdle(conn: Connection, as_of_utc: datetime, today_msk: date) -> dict[str, Any]:
+    rusfar_row = (
+        conn.execute(
+            text(
+                "SELECT observation_date, value FROM macro_observations"
+                " WHERE series_code = 'RUSFAR' AND available_ts <= :now AND observation_date <= :today"
+                " ORDER BY observation_date DESC, available_ts DESC LIMIT 1"
+            ),
+            {"now": as_of_utc, "today": today_msk},
+        )
+        .mappings()
+        .first()
+    )
+    return build_cash_hurdle(
+        _opt_decimal(rusfar_row["value"]) if rusfar_row is not None else None,
+        rusfar_row["observation_date"] if rusfar_row is not None else None,
+    )
+
+
+def _build_fund_scanner_enrichment(
+    conn: Connection,
+    as_of_utc: datetime,
+    today_msk: date,
+    bars_for_factors: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    snap, snap_ok = _load_fund_snapshot_safe()
+    raw_cards = snap.get("cards")
+    snap_cards: Mapping[str, Mapping[str, Any]] = (
+        raw_cards if isinstance(raw_cards, Mapping) else {}
+    )
+    snap_as_of = _snap_date(snap.get("as_of_date"))
+
+    price_by_ticker: dict[str, Decimal | None] = {}
+    for t, rows in bars_for_factors.items():
+        if rows:
+            raw_c = rows[-1].get("raw_close", rows[-1].get("close"))
+            price_by_ticker[str(t)] = _opt_decimal(raw_c)
+    price_by_ticker = dict(sorted(price_by_ticker.items()))
+    tickers = list(price_by_ticker.keys())
+
+    doc_rows = _query_exchange_doc_rows(conn, as_of_utc, today_msk)
+    live_res = compute_live_exchange_metrics(doc_rows, tickers, today_msk, as_of_utc)
+    live_by_t = live_res["by_ticker"]
+    live_meta = live_res["meta"]
+    live_present = bool(live_meta.get("live_docs_present"))
+
+    indexes = compute_fund_indexes(snap_cards, price_by_ticker, today_msk)
+    median_f = indexes["median_f_score"]
+    summary_by_t: dict[str, Any] = {}
+    peer_rows: list[dict[str, Any]] = []
+    for t in tickers:
+        card = snap_cards.get(t)
+        summary_by_t[t] = summarize_card_core(
+            card,
+            price_by_ticker[t],
+            today_msk,
+            snap_as_of,
+            indexes["mood_pct_by_ticker"].get(t),
+            median_f,
+            live_by_t.get(t),
+            live_present,
+        )
+        if card is not None:
+            val = compute_live_valuation(card, price_by_ticker[t], today_msk)
+            m_l = compute_live_mood(card, price_by_ticker[t])
+            nsec = card.get("noise") or {}
+            peer_rows.append(
+                {
+                    "peer_pool_label": card.get("peer_pool_label") or "прочее",
+                    "pe_now": val["pe_now"],
+                    "pe_usable_now": val["pe_usable_now"],
+                    "pb_now": val["pb_now"],
+                    "pb_usable_now": val["pb_usable_now"],
+                    "ev_now": val["ev_ebitda_now"],
+                    "ev_usable_now": val["ev_usable_now"],
+                    "roe_ltm_pct": val["roe_ltm_pct"],
+                    "mood_ba_now": m_l["mood_ba_now"],
+                    "noise_score_snap": nsec.get("score"),
+                }
+            )
+
+    vals = [s for s in summary_by_t.values() if s.get("available")]
+    overview = {
+        "available": snap_ok and bool(snap_cards),
+        "as_of_date": snap.get("as_of_date"),
+        "price_ref_date": snap.get("price_ref_date"),
+        "snapshot_age_days": (today_msk - snap_as_of).days if snap_as_of is not None else None,
+        "cards_matched": len(vals),
+        "median_f_score": median_f,
+        "f_valid_count": indexes["f_valid_count"],
+        "mood_valid_count": indexes["mood_valid_count"],
+        "confluence_count": sum(
+            1 for s in vals if s.get("fund_regime", {}).get("code") == "FUND_MOOD_CONFLUENCE"
+        ),
+        "trap_flag_count": sum(1 for s in vals if s.get("has_trap_flag")),
+        "exchange_stress_count": sum(
+            1 for s in vals if s.get("fund_regime", {}).get("code") == "EXCHANGE_STRESS"
+        ),
+        "stale_now_count": sum(1 for s in vals if s.get("stale_now")),
+        "no_mood_count": sum(1 for s in vals if s.get("mood_coverage") == "none"),
+        "live_exchange_meta": live_meta,
+        "note_ru": (
+            "Фундамент МСФО LTM, настроение брокеров (breadth-adjusted, пересчитан потенциал к закрытию ОС из БД) и инфошум — "
+            "из проверенного снимка с явной датой as_of; null не заменяется на 0, мультипликаторы только при *_usable. "
+            "Меры биржи (дискретные аукционы, остановки, уведомления) — живые официальные уведомления MOEX ISS /sitenews из БД. "
+            "Совпадение фундамента и брокеров — очередь на разбор, а не автоматический ордер."
+        ),
+    }
+    return summary_by_t, overview, compute_peer_pool_summary(peer_rows)
+
+
 def _query_market_scanner(conn: Connection, as_of: datetime) -> dict[str, Any]:
     as_of_utc = to_utc(as_of)
     today_msk = as_of_utc.astimezone(MSK).date()
@@ -1125,6 +1287,12 @@ def _query_market_scanner(conn: Connection, as_of: datetime) -> dict[str, Any]:
         top_n=20,
     )
 
+    (
+        fund_summary_by_ticker,
+        fund_overview,
+        fund_peer_pool_summary,
+    ) = _build_fund_scanner_enrichment(conn, as_of_utc, today_msk, bars_for_factors)
+
     return {
         "tracked_count": len(items),
         "candidates_in_db": len(inst_rows),
@@ -1156,6 +1324,9 @@ def _query_market_scanner(conn: Connection, as_of: datetime) -> dict[str, Any]:
         ),
         "items": items,
         "factor_details_by_ticker": factor_details_by_ticker,
+        "fund_summary_by_ticker": fund_summary_by_ticker,
+        "fund_overview": fund_overview,
+        "fund_peer_pool_summary": fund_peer_pool_summary,
     }
 
 
@@ -1194,6 +1365,9 @@ def build_scanner_item_payload(context: Mapping[str, Any], ticker: str) -> dict[
                 found = it
                 break
     item_out: dict[str, Any] | None = dict(found) if found is not None else None
+    f_sum = ms_map.get("fund_summary_by_ticker")
+    if item_out is not None and isinstance(f_sum, Mapping) and f_sum.get(wanted) is not None:
+        item_out["fund_sent"] = f_sum[wanted]
     fd = ms_map.get("factor_details_by_ticker")
     ex = fd.get(wanted) if isinstance(fd, Mapping) else None
     if item_out is not None and isinstance(ex, Mapping):
@@ -1360,6 +1534,141 @@ class PostgresAnalyticsService:
 
     async def get_context(self) -> dict[str, Any]:
         return await asyncio.to_thread(self._get_context_sync)
+
+    async def get_fund_card(self, ticker: str) -> dict[str, Any]:
+        if not ticker.strip() or len(ticker) > 16:
+            raise ValueError("ticker must be non-blank with length <= 16")
+        return await asyncio.to_thread(self._get_fund_card_sync, ticker.strip().upper())
+
+    async def get_fund_cards_for_tickers(self, tickers: Sequence[str]) -> dict[str, Any]:
+        clean = sorted({str(t).strip().upper() for t in tickers if str(t).strip()})[:150]
+        return await asyncio.to_thread(self._get_fund_cards_sync, clean)
+
+    def _get_fund_card_sync(self, ticker: str) -> dict[str, Any]:
+        by_t, meta, as_of_utc = self._collect_fund_details([ticker])
+        detail = dict(by_t.get(ticker) or {"ticker": ticker, "found": False})
+        detail["as_of"] = as_of_utc
+        detail["meta"] = meta
+        return api_dict(detail)
+
+    def _get_fund_cards_sync(self, tickers: list[str]) -> dict[str, Any]:
+        by_t, meta, as_of_utc = self._collect_fund_details(tickers)
+        return api_dict({"as_of": as_of_utc, "meta": meta, "by_ticker": by_t})
+
+    def _collect_fund_details(
+        self, wanted: Sequence[str]
+    ) -> tuple[dict[str, Any], dict[str, Any], datetime]:
+        with self._snapshot() as (conn, as_of):
+            as_of_utc = to_utc(as_of)
+            today_msk = as_of_utc.astimezone(MSK).date()
+            snap, snap_ok = _load_fund_snapshot_safe()
+            raw_cards = snap.get("cards")
+            snap_cards: Mapping[str, Mapping[str, Any]] = (
+                raw_cards if isinstance(raw_cards, Mapping) else {}
+            )
+            snap_as_of = _snap_date(snap.get("as_of_date"))
+            all_t = sorted(set(snap_cards.keys()) | {t for t in wanted if t})
+            if not all_t:
+                all_t = ["SBER"]
+
+            price_rows = (
+                conn.execute(
+                    text(
+                        "SELECT DISTINCT ON (b.instrument_uid) i.ticker AS ticker,"
+                        " b.close AS close, b.trade_session_date AS trade_date, b.start_ts AS start_ts"
+                        " FROM bars b JOIN instruments i ON i.instrument_uid = b.instrument_uid"
+                        " WHERE i.ticker IN :tickers AND b.timeframe = '1d' AND b.is_stale = FALSE"
+                        " AND b.end_ts <= :now AND b.available_ts <= :now"
+                        " ORDER BY b.instrument_uid, b.start_ts DESC,"
+                        " CASE WHEN b.source = 'ISS' THEN 0 ELSE 1 END ASC"
+                    ).bindparams(bindparam("tickers", expanding=True)),
+                    {"tickers": all_t, "now": as_of_utc},
+                )
+                .mappings()
+                .all()
+            )
+            price_by_ticker: dict[str, Decimal | None] = {}
+            last_date_by_t: dict[str, str | None] = {}
+            for r in price_rows:
+                t = str(r["ticker"]).upper()
+                price_by_ticker[t] = _as_decimal(r["close"])
+                td = r.get("trade_date")
+                if isinstance(td, date):
+                    last_date_by_t[t] = td.isoformat()
+                else:
+                    last_date_by_t[t] = to_utc(r["start_ts"]).astimezone(MSK).date().isoformat()
+            for t in all_t:
+                price_by_ticker.setdefault(t, None)
+                last_date_by_t.setdefault(t, None)
+
+            doc_rows = _query_exchange_doc_rows(conn, as_of_utc, today_msk)
+            live_res = compute_live_exchange_metrics(doc_rows, all_t, today_msk, as_of_utc)
+            live_by_t = live_res["by_ticker"]
+            live_meta = live_res["meta"]
+            indexes = compute_fund_indexes(snap_cards, price_by_ticker, today_msk)
+            median_f = indexes["median_f_score"]
+            cash_hurdle = _query_cash_hurdle(conn, as_of_utc, today_msk)
+
+            peer_rows: list[dict[str, Any]] = []
+            for t in all_t:
+                card = snap_cards.get(t)
+                if card is None:
+                    continue
+                val = compute_live_valuation(card, price_by_ticker[t], today_msk)
+                m_l = compute_live_mood(card, price_by_ticker[t])
+                nsec = card.get("noise") or {}
+                peer_rows.append(
+                    {
+                        "peer_pool_label": card.get("peer_pool_label") or "прочее",
+                        "pe_now": val["pe_now"],
+                        "pe_usable_now": val["pe_usable_now"],
+                        "pb_now": val["pb_now"],
+                        "pb_usable_now": val["pb_usable_now"],
+                        "ev_now": val["ev_ebitda_now"],
+                        "ev_usable_now": val["ev_usable_now"],
+                        "roe_ltm_pct": val["roe_ltm_pct"],
+                        "mood_ba_now": m_l["mood_ba_now"],
+                        "noise_score_snap": nsec.get("score"),
+                    }
+                )
+            pool_summary = compute_peer_pool_summary(peer_rows)
+            pool_by_label = {str(p["peer_pool"]): p for p in pool_summary}
+
+            by_t: dict[str, Any] = {}
+            for t in wanted:
+                card = snap_cards.get(t)
+                detail = build_fund_card_detail(
+                    card,
+                    ticker=t,
+                    price_now=price_by_ticker.get(t),
+                    last_bar_date=last_date_by_t.get(t),
+                    today_msk=today_msk,
+                    snap_as_of=snap_as_of,
+                    snap_meta={
+                        "as_of_date": snap.get("as_of_date"),
+                        "price_ref_date": snap.get("price_ref_date"),
+                        "snapshot_available": snap_ok,
+                    },
+                    mood_pct=indexes["mood_pct_by_ticker"].get(t),
+                    median_f=median_f,
+                    live_exch=live_by_t.get(t),
+                    live_meta=live_meta,
+                    cash_hurdle=cash_hurdle,
+                )
+                detail["peer_pool_median"] = (
+                    pool_by_label.get(str(card.get("peer_pool_label"))) if card else None
+                )
+                by_t[t] = detail
+
+            meta_out = {
+                "snapshot_available": snap_ok,
+                "snapshot_as_of_date": snap.get("as_of_date"),
+                "price_ref_date": snap.get("price_ref_date"),
+                "today_msk": today_msk.isoformat(),
+                "median_f_score": median_f,
+                "live_exchange_meta": live_meta,
+            }
+            return by_t, meta_out, as_of_utc
 
     async def get_portfolio(self, *, account_id: str) -> dict[str, Any]:
         if not account_id.strip() or len(account_id) > 64:
@@ -2041,7 +2350,10 @@ class PostgresAnalyticsService:
                         " (SELECT count(*) FROM index_constituents_history) AS ich_n,"
                         " (SELECT COALESCE(max(id), 0) FROM index_constituents_history) AS ich_max_id,"
                         " (SELECT count(*) FROM macro_observations WHERE series_code = 'RUSFAR') AS r_n,"
-                        " (SELECT COALESCE(max(id), 0) FROM macro_observations WHERE series_code = 'RUSFAR') AS r_max_id"
+                        " (SELECT COALESCE(max(id), 0) FROM macro_observations WHERE series_code = 'RUSFAR') AS r_max_id,"
+                        " (SELECT count(*) FROM documents WHERE source = 'MOEX_ISS_SITENEWS') AS doc_n,"
+                        " (SELECT COALESCE(max(available_ts), 'epoch'::timestamptz) FROM documents"
+                        " WHERE source = 'MOEX_ISS_SITENEWS') AS doc_max_av"
                     )
                 )
                 .mappings()
@@ -2054,6 +2366,7 @@ class PostgresAnalyticsService:
                 f"{scanner_fp_row['ich_n']}:{scanner_fp_row['ich_max_id']}:"
                 f"{scanner_fp_row['r_n']}:{scanner_fp_row['r_max_id']}:"
                 f"{scanner_fp_row['ip_n']}:{scanner_fp_row['inst_n']}:"
+                f"{scanner_fp_row['doc_n']}:{scanner_fp_row['doc_max_av']}:"
                 f"{to_utc(as_of).astimezone(MSK).date().isoformat()}"
             )
             if (

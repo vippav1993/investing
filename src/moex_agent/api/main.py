@@ -302,6 +302,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         data = await _run_analytics(analytics_service.get_context())
         return build_scanner_item_payload(data, ticker)
 
+    @app.get(
+        "/internal/v1/analytics/market/fund-card",
+        dependencies=[Depends(require_api_token)],
+    )
+    async def get_fund_card_analytics(
+        ticker: Annotated[str, Query(min_length=1, max_length=16)],
+    ) -> dict[str, Any]:
+        return await _run_analytics(analytics_service.get_fund_card(ticker))
+
     @app.get("/internal/v1/analytics/portfolio", dependencies=[Depends(require_api_token)])
     async def get_portfolio_analytics(
         account_id: Annotated[str, Query(min_length=1, max_length=64)],

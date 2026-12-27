@@ -92,7 +92,7 @@
         </div>
 
         <div class="sub-panel">
-          <div class="subsection-title">Сканер топ-100 акций MOEX по обороту: 20 индикаторов, баллы L/S, ширина рынка и план</div>
+          <div class="subsection-title">Сканер топ-100 акций MOEX: 20 индикаторов, фундамент МСФО, брокеры, инфошум и план</div>
           <div id="scanner-breadth-cards" class="cards-grid" aria-label="Ширина рынка и охват сканера">
             <div class="empty-state cards-empty">Ширина рынка появится после подключения токена.</div>
           </div>
@@ -110,6 +110,9 @@
                 <option value="squeeze">Сжатие волатильности (TTM squeeze или перцентиль BB &lt; 20)</option>
                 <option value="vetoed">Под вето (ликвидность или дивидендное окно)</option>
                 <option value="div_verified">С историей дивидендов в БД (есть записи выплат)</option>
+                <option value="fund_confluence">Фундамент LTM + настроение брокеров совпадают (confluence)</option>
+                <option value="no_exchange_stress">Без дискретных аукционов и остановок MOEX (live 30д)</option>
+                <option value="no_fund_trap">Без флагов фундаментальной ловушки (LTM)</option>
               </select>
             </label>
             <label>Сортировка
@@ -117,6 +120,9 @@
                 <option value="">По баллу TA / вето (серверный порядок)</option>
                 <option value="factor_moex">По факторному рангу MOEX</option>
                 <option value="sector">По сектору, внутри сектора по фактору</option>
+                <option value="fund_score">По фундаментальному баллу LTM (пригодные сверху)</option>
+                <option value="mood_ba">По настроению брокеров (с поправкой на ширину охвата)</option>
+                <option value="noise_low">По возрастанию инфошума (тихие бумаги сверху)</option>
               </select>
             </label>
             <label>Бумага для детальной карточки
@@ -135,7 +141,7 @@
           </div>
           <div id="market-scanner-panel"><p class="empty-state">Подключите токен — появится сканер ликвидных акций MOEX.</p></div>
           <div class="scanner-detail-section">
-            <div class="subsection-title">Детальная карточка бумаги: библиотека 20 индикаторов, баллы Long / Short и условный план</div>
+            <div class="subsection-title">Детальная карточка бумаги: фундамент МСФО, брокеры, инфошум и меры MOEX, 20 индикаторов и план</div>
             <div id="scanner-detail-box">
               <p class="empty-state">Выберите бумагу в таблице, на карте или в списке — появятся все 20 индикаторов, расшифровка баллов L/S, уровни и план.</p>
             </div>

@@ -69,6 +69,8 @@
     scenarioChartLoading: {},
     lastScenarioDetailSig: null,
     scannerSelectedTicker: null,
+    fundCardCache: {},
+    fundCardLoading: {},
     autoRefreshEnabled: true,
     autoRefreshInFlight: false,
   };
@@ -420,18 +422,47 @@
   function applyScannerExtras(data) {
     if (!data || !data.market_scanner || !Array.isArray(data.market_scanner.items)) return;
     const byT = data.market_scanner.factor_details_by_ticker;
-    if (!byT) return;
+    const fSum = data.market_scanner.fund_summary_by_ticker;
     data.market_scanner.items.forEach((it) => {
       if (!it || it.ticker === undefined || it.ticker === null) return;
-      const ex = byT[String(it.ticker)];
-      if (!ex) return;
-      if (ex.factor_moex) it.factor_moex = ex.factor_moex;
-      if (ex.dividend_source_status_ru) it.dividend_source_status_ru = ex.dividend_source_status_ru;
-      if (it.plan_long && typeof it.plan_long === "object") {
-        if (it.plan_long.at_close && ex.plan_cash_note_at_close) it.plan_long.at_close.cash_hurdle_compare_ru = ex.plan_cash_note_at_close;
-        if (it.plan_long.on_pullback && ex.plan_cash_note_pullback) it.plan_long.on_pullback.cash_hurdle_compare_ru = ex.plan_cash_note_pullback;
+      if (byT) {
+        const ex = byT[String(it.ticker)];
+        if (ex) {
+          if (ex.factor_moex) it.factor_moex = ex.factor_moex;
+          if (ex.dividend_source_status_ru) it.dividend_source_status_ru = ex.dividend_source_status_ru;
+          if (it.plan_long && typeof it.plan_long === "object") {
+            if (it.plan_long.at_close && ex.plan_cash_note_at_close) it.plan_long.at_close.cash_hurdle_compare_ru = ex.plan_cash_note_at_close;
+            if (it.plan_long.on_pullback && ex.plan_cash_note_pullback) it.plan_long.on_pullback.cash_hurdle_compare_ru = ex.plan_cash_note_pullback;
+          }
+        }
+      }
+      if (fSum && fSum[String(it.ticker)]) {
+        it.fund_sent = fSum[String(it.ticker)];
       }
     });
+  }
+
+  async function ensureFundCard(ticker, forceReload) {
+    const t = ticker ? String(ticker).trim().toUpperCase() : "";
+    if (!t || !state.token) return;
+    if (!forceReload && state.fundCardCache[t]) return;
+    if (state.fundCardLoading[t]) return;
+    state.fundCardLoading[t] = true;
+    try {
+      const data = await apiGet("/internal/v1/analytics/market/fund-card", { ticker: t });
+      if (data && typeof data === "object") {
+        state.fundCardCache[t] = data;
+      }
+    } catch (err) {
+      state.fundCardCache[t] = {
+        ticker: t,
+        found: false,
+        load_error_ru: "Сервер не отдал карточку фундамента/брокеров/шума для " + t + " — показаны TA, фактор MOEX и план. Попробуйте повторить загрузку.",
+      };
+    } finally {
+      delete state.fundCardLoading[t];
+    }
+    renderMarketScanner();
   }
 
   async function doLoadContext(light) {
@@ -745,6 +776,40 @@
       sShare !== null && sShare >= 25 ? "card-warn" : null,
       sc.note_ru || "Концентрация секторов не пришла с сервером."
     );
+    const fo = ms.fund_overview;
+    if (fo && fo.available) {
+      const le = fo.live_exchange_meta || {};
+      addMetricCard(
+        breadthHost,
+        "Фундамент + брокеры (confluence)",
+        String(fo.confluence_count || 0) + " бумаг",
+        "Ловушек LTM: " + String(fo.trap_flag_count || 0) + " · F≥медианы: " + String(fo.f_valid_count || 0) +
+          " · live мер: " + (le.live_docs_present ? String(le.docs_in_window_count || 0) : "не загружены"),
+        "pos-text",
+        fo.confluence_count > 0 ? "card-pos" : "",
+        fo.note_ru || "Срез фундамента и брокеров."
+      );
+    }
+  }
+
+  function renderSectorFundMedians(parent, ms) {
+    const pools = ms.fund_peer_pool_summary;
+    if (!Array.isArray(pools) || !pools.length) return;
+    const det = el("details", "scanner-notes-details");
+    det.appendChild(el("summary", null, "Медианы секторных пулов: пригодные P/E, P/B, EV/EBITDA, ROE, настроение брокеров и шум (перцентили LTM считаются внутри этих пулов) — открыть"));
+    const rows = pools.map((p) => {
+      return [
+        String(p.peer_pool || "—") + " (" + String(p.n_tickers || 0) + ")",
+        p.pe_median !== null && p.pe_median !== undefined ? fmtDecShort(p.pe_median, 2) + "× (n=" + String(p.pe_n) + ")" : "н/д",
+        p.pb_median !== null && p.pb_median !== undefined ? fmtDecShort(p.pb_median, 2) + "× (n=" + String(p.pb_n) + ")" : "н/д",
+        p.ev_median !== null && p.ev_median !== undefined ? fmtDecShort(p.ev_median, 2) + "× (n=" + String(p.ev_n) + ")" : "н/д",
+        p.roe_median_pct !== null && p.roe_median_pct !== undefined ? fmtDecShort(p.roe_median_pct, 1) + "% (n=" + String(p.roe_n) + ")" : "н/д",
+        p.mood_median !== null && p.mood_median !== undefined ? fmtDecShort(p.mood_median, 1) + " (n=" + String(p.mood_n) + ")" : "null",
+        p.noise_median !== null && p.noise_median !== undefined ? fmtDecShort(p.noise_median, 1) : "н/д"
+      ];
+    });
+    det.appendChild(buildRichTable(["Пул для перцентилей", "P/E медиана", "P/B медиана", "EV/EBITDA медиана", "ROE медиана", "Настроение M медиана", "Инфошум медиана"], rows));
+    parent.appendChild(det);
   }
 
   function renderScannerRsAtrMap(mapHost, items, selectedTicker) {
@@ -865,6 +930,7 @@
     state.scannerSelectedTicker = ticker ? String(ticker) : null;
     renderMarketScanner();
     ensureScannerItemDetail(state.scannerSelectedTicker);
+    ensureFundCard(state.scannerSelectedTicker, false);
     if (shouldScroll) {
       const box = $("scanner-detail-box");
       if (box && typeof box.scrollIntoView === "function") {
@@ -996,6 +1062,221 @@
     parent.appendChild(el("p", "scope-note", String(msNote || fm.note_ru || "")));
   }
 
+  function fundBadgeClass(code) {
+    if (code === "FUND_MOOD_CONFLUENCE") return "badge badge-ok";
+    if (code === "EXCHANGE_STRESS" || code === "VALUE_TRAP_FLAG") return "badge badge-danger";
+    if (code === "NOISE_WITHOUT_FUND" || code === "WEAK_FUND_AND_MOOD" || code === "LTM_ABOVE_MOOD") return "badge badge-warn";
+    return "badge badge-neutral";
+  }
+
+  function appendFundKvGrid(card, pairs) {
+    const kv = el("div", "scanner-plan-kv");
+    pairs.forEach((pair) => {
+      const box = el("div", "scanner-plan-kv-item");
+      box.appendChild(el("div", "scanner-plan-kv-label", pair[0]));
+      box.appendChild(el("div", "scanner-plan-kv-val", pair[1]));
+      kv.appendChild(box);
+    });
+    card.appendChild(kv);
+  }
+
+  function renderFundCardBlock(parent, it) {
+    const t = String(it.ticker || "").trim().toUpperCase();
+    if (!t) return;
+    const wrap = el("div", "sub-panel");
+    wrap.appendChild(el("div", "subsection-title", "Фундамент МСФО, настроение брокеров, инфошум, меры биржи MOEX и дивиденды"));
+    const fc = state.fundCardCache[t];
+    if (!fc) {
+      wrap.appendChild(el("p", "empty-state", state.fundCardLoading[t] ? "Загружаю карточку с сервера для " + t + "…" : "Готовлю загрузку карточки фундамента, брокеров и шума для " + t + "…"));
+      parent.appendChild(wrap);
+      ensureFundCard(t, false);
+      return;
+    }
+    if (!fc.found) {
+      wrap.appendChild(el("p", "scope-note", String(fc.load_error_ru || "Карточки фундамента для этого тикера нет в проверенном снимке — решение по TA и плану ниже, без домыслов фундамента.")));
+      const btnRetry = el("button", "btn btn-small", "Повторить загрузку карточки");
+      btnRetry.addEventListener("click", function () {
+        ensureFundCard(t, true);
+      });
+      wrap.appendChild(btnRetry);
+      parent.appendChild(wrap);
+      return;
+    }
+
+    const reg = fc.fund_regime || {};
+    const regLine = el("div", "scanner-plan-head");
+    regLine.appendChild(el("span", fundBadgeClass(reg.code), String(reg.badge_ru || "Режим не определён")));
+    regLine.appendChild(el("span", "badge badge-neutral", "снимок от " + String(fc.snapshot_as_of_date || "—")));
+    wrap.appendChild(regLine);
+    wrap.appendChild(el("p", "scope-note", "Основание режима: " + String(reg.reason_ru || "")));
+    wrap.appendChild(el("p", "scope-note", String(fc.basis_note_ru || "")));
+
+    const f = fc.fundamental || {};
+    const m = fc.sentiment || {};
+    const n = fc.noise_snapshot || {};
+    const nr = n.regime_info || {};
+    const ex = fc.exchange_measures_live || {};
+    const exMeta = ex.meta || {};
+
+    const grid = el("div", "scanner-plan-grid");
+
+    const cFund = el("div", "scanner-plan-card");
+    cFund.appendChild(el("div", "scanner-plan-head", "Фундамент МСФО (LTM)"));
+    appendFundKvGrid(cFund, [
+      ["Фундаментальный балл LTM", f.score !== null && f.score !== undefined ? fmtDecShort(f.score, 1) + " / 100" + (f.stale_now ? " (LTM старый — скрыт)" : "") : "null — " + String(f.null_reason || "не считается")],
+      ["P/E пригодный", f.pe_usable_now ? fmtDecShort(f.pe_now, 2) + "×" : "н/д (исключён)"],
+      ["EV/EBITDA пригодный", f.ev_usable_now ? fmtDecShort(f.ev_ebitda_now, 2) + "×" : "н/д (исключён)"],
+      ["P/B пригодный", f.pb_usable_now ? fmtDecShort(f.pb_now, 2) + "×" : "н/д (исключён)"],
+      ["ROE LTM", f.roe_ltm_pct !== null && f.roe_ltm_pct !== undefined ? fmtDecShort(f.roe_ltm_pct, 1) + " %" : "н/д"],
+      ["ЧД / EBITDA", f.nd_ebitda !== null && f.nd_ebitda !== undefined ? fmtDecShort(f.nd_ebitda, 2) + "×" : "н/д"],
+      ["Дивдоходность LTM (историч.)", f.div_ltm_yield_now_pct !== null && f.div_ltm_yield_now_pct !== undefined ? fmtDecShort(f.div_ltm_yield_now_pct, 2) + " %" : "н/д"],
+      ["Период LTM / свежесть", String(f.ltm_period_end || "—") + (f.stale_now ? " — СТАРЫЙ (>210 дн.)" : " — свежий")]
+    ]);
+    const exclNotes = [];
+    if (!f.pe_usable_now && f.pe_excl_reason) exclNotes.push("P/E: " + String(f.pe_excl_reason));
+    if (!f.ev_usable_now && f.ev_excl_reason) exclNotes.push("EV/EBITDA: " + String(f.ev_excl_reason));
+    if (exclNotes.length) cFund.appendChild(el("div", "scanner-ind-meta", exclNotes.join(" · ")));
+    if (Array.isArray(f.trap_flags) && f.trap_flags.length) {
+      const ulT = el("ul", "scanner-mini-list");
+      f.trap_flags.forEach((tf) => ulT.appendChild(el("li", "neg-text", "Ловушка: " + String(tf))));
+      cFund.appendChild(ulT);
+    }
+    if (fc.peer_pool_median) {
+      const pm = fc.peer_pool_median;
+      cFund.appendChild(el("div", "scanner-ind-meta", "Медиана пула «" + String(pm.peer_pool || "—") + "»: P/E " +
+        (pm.pe_median !== null ? fmtDecShort(pm.pe_median, 2) : "н/д") + " (n=" + String(pm.pe_n || 0) + "), EV/EBITDA " +
+        (pm.ev_median !== null ? fmtDecShort(pm.ev_median, 2) : "н/д") + " (n=" + String(pm.ev_n || 0) + "), ROE " +
+        (pm.roe_median_pct !== null ? fmtDecShort(pm.roe_median_pct, 1) + "%" : "н/д")));
+    }
+    cFund.appendChild(el("div", "scanner-ind-meta", "Пул сравнения: " + String(fc.peer_pool_label || "—") + ". Покрытие весов скора: " + String(f.coverage_w_pct !== null && f.coverage_w_pct !== undefined ? f.coverage_w_pct + "%" : "—") + ". Дивдоходность LTM — прошлые выплаты, не прогноз."));
+    grid.appendChild(cFund);
+
+    const cMood = el("div", "scanner-plan-card");
+    cMood.appendChild(el("div", "scanner-plan-head", "Настроение брокеров (не ДОХОДЪ)"));
+    appendFundKvGrid(cMood, [
+      ["Mood breadth-adjusted", m.mood_ba_now !== null && m.mood_ba_now !== undefined ? fmtDecShort(m.mood_ba_now, 2) + " / 100" : "null — мнений нет (не «нейтрально»)"],
+      ["Перцентиль в топ-100", m.mood_pct_now !== null && m.mood_pct_now !== undefined ? fmtDecShort(m.mood_pct_now, 1) + " %" : "—"],
+      ["Уверенность охвата", String(m.coverage_confidence || "none") + " · мнений " + String(m.n_views || 0)],
+      ["Баланс мнений", "бычьи " + String(m.n_bull || 0) + " / нейтр. " + String(m.n_neutral || 0) + " / медвежьи " + String(m.n_bear || 0)],
+      ["Медианная цель брокеров", m.target_med_rub !== null && m.target_med_rub !== undefined ? fmtPriceRub(m.target_med_rub) + " ₽" : "нет цели в RUB — балл по рейтингам"],
+      ["Потенциал к цене ОС", m.pot_now_pct !== null && m.pot_now_pct !== undefined ? scannerSignedPct(m.pot_now_pct) : "—"],
+      ["Дата базы мнений", String(m.base_date || "—") + (m.polarized ? " · ПОЛЯРИЗОВАНЫ" : "")],
+      ["Открытые идеи MOEX (инстит.)", m.open_ideas_inst ? "открыто " + String(m.open_ideas_inst.n_open || 0) + ", на рост " + String(m.open_ideas_inst.n_growth || 0) + ", посл. идея " + String(m.open_ideas_inst.last_idea_date || "—") : "нет идей"]
+    ]);
+    if (m.polarized || Number(m.affiliate_n || 0) > 0) {
+      const tags = el("div", null, "");
+      if (m.polarized) tags.appendChild(el("span", "badge badge-warn", "Поляризованные оценки (сильный разброс)"));
+      if (Number(m.affiliate_n || 0) > 0) tags.appendChild(el("span", "badge badge-neutral", "Аффилированных с эмитентом брокеров: " + String(m.affiliate_n)));
+      cMood.appendChild(tags);
+    }
+    if (Array.isArray(m.views) && m.views.length) {
+      const ulV = el("ul", "scanner-mini-list");
+      m.views.slice(0, 4).forEach((v) => {
+        const potTxt = v.pot_now_pct !== null && v.pot_now_pct !== undefined ? " (" + scannerSignedPct(v.pot_now_pct) + ")" : "";
+        ulV.appendChild(el("li", null, String(v.broker || "—") + " · " + String(v.date || "—") + " · " + String(v.rating || "—") + (v.target_rub ? " · цель " + fmtPriceRub(v.target_rub) + " ₽" + potTxt : "")));
+      });
+      cMood.appendChild(ulV);
+    }
+    const dm = fc.dohod_model_separate || {};
+    cMood.appendChild(el("div", "scanner-ind-meta", "Модель УК «ДОХОДЪ» (" + String(dm.model_date || "—") + ", не консенсус): DSI " +
+      (dm.dsi !== null && dm.dsi !== undefined ? String(dm.dsi) : "н/д") + ", баллы из 20 — DCF " + String(dm.dcf || "—") +
+      " / Value " + String(dm.value || "—") + " / DV " + String(dm.dv || "—") + " / SE " + String(dm.se !== null && dm.se !== undefined ? dm.se : "н/д") +
+      " / Div " + String(dm.div || "—") + ". Прогноз дивидендов УК на 12 мес: " +
+      (dm.fwd_div_12m_rub !== null && dm.fwd_div_12m_rub !== undefined ? fmtDecShort(dm.fwd_div_12m_rub, 2) + " ₽ (" + fmtDecShort(dm.fwd_div_12m_yield_ref_pct, 2) + "% к эталону) — модель, не решение ВОСА." : "н/д")));
+    grid.appendChild(cMood);
+
+    const cNoise = el("div", "scanner-plan-card");
+    cNoise.appendChild(el("div", "scanner-plan-head", "Инфошум снимка и live меры MOEX"));
+    appendFundKvGrid(cNoise, [
+      ["Инфошум (снимок)", n.score !== null && n.score !== undefined ? fmtDecShort(n.score, 1) + " / 100" : "н/д"],
+      ["Режим шума", String(nr.label_ru || "—")],
+      ["Новостей 7д / 30д", String(n.news_7d !== undefined ? n.news_7d : "—") + " / " + String(n.news_30d !== undefined ? n.news_30d : "—")],
+      ["Доля прямых заголовков", n.direct_share_pct !== null && n.direct_share_pct !== undefined ? fmtDecShort(n.direct_share_pct, 1) + " %" : "н/д"],
+      ["Фунд. темы / микро-коммент.", (n.fund_topic_share_pct !== null && n.fund_topic_share_pct !== undefined ? fmtDecShort(n.fund_topic_share_pct, 1) + "%" : "н/д") + " / " + (n.mc_share_pct !== null && n.mc_share_pct !== undefined ? fmtDecShort(n.mc_share_pct, 1) + "%" : "н/д")],
+      ["Live: дискретные аукционы / паузы", exMeta.live_docs_present ? String(ex.discrete_auctions_30d_n || 0) + " / " + String(ex.halts_30d_n || 0) : "нет live-данных"],
+      ["Live: не-репо уведомления 30д", exMeta.live_docs_present ? String(ex.non_repo_30d_n || 0) + " шт. · вес " + fmtDecShort(ex.weighted_exchange_30d, 2) : "не загружены"],
+      ["Live: недив. меры дестабилизации", exMeta.live_docs_present ? String(ex.non_div_destab_30d_n || 0) : "нет live-данных"]
+    ]);
+    if (!exMeta.live_docs_present) {
+      cNoise.appendChild(el("div", "neg-text", "Live-уведомления MOEX ещё не загружены в БД — отсутствие счётчиков НЕ доказывает отсутствие мер биржи."));
+    }
+    if (nr.mc_note_ru) cNoise.appendChild(el("div", "scanner-ind-meta", String(nr.mc_note_ru)));
+    if (Array.isArray(ex.top_notices_live) && ex.top_notices_live.length) {
+      const ulE = el("ul", "scanner-mini-list");
+      ex.top_notices_live.forEach((ev2) => {
+        ulE.appendChild(el("li", null, String(ev2.date || "") + " · " + String(ev2.category_ru || "") + ": " + String(ev2.title || "")));
+      });
+      cNoise.appendChild(ulE);
+    } else if (exMeta.live_docs_present) {
+      cNoise.appendChild(el("div", "scanner-ind-meta", "За 30 дней значимых нерепо-уведомлений по этой бумаге не найдено (live ISS)."));
+    }
+    if (Array.isArray(n.top_news) && n.top_news.length) {
+      const ulN = el("ul", "scanner-mini-list");
+      n.top_news.slice(0, 3).forEach((nw) => {
+        ulN.appendChild(el("li", null, "Новость " + String(nw.date || "—") + ": " + String(nw.title || "")));
+      });
+      cNoise.appendChild(ulN);
+    }
+    cNoise.appendChild(el("div", "scanner-ind-meta", "Инфошум — срез на дату пакета (" + String(fc.snapshot_as_of_date || "—") + ", окна 7/30 дней от неё), не поток live-новостей. Меры MOEX — официальный ISS /sitenews из БД (cron каждые 30 мин)."));
+    grid.appendChild(cNoise);
+
+    wrap.appendChild(grid);
+
+    wrap.appendChild(el("div", "scanner-group-title", "Дивиденды: проверенный статус ВОСА (на дату снимка — не путать рекомендацию СД с решением акционеров)"));
+    const divs = Array.isArray(fc.dividends_verified) ? fc.dividends_verified : [];
+    if (!divs.length) {
+      wrap.appendChild(el("p", "scope-note", "Проверенных ближайших выплат с подтверждённым статусом ВОСА в пакете нет. Это не гарантия отсутствия отсечки — сверяйте также дивидендный календарь БД выше."));
+    } else {
+      const dGrid = el("div", "scanner-plan-grid");
+      divs.forEach((d) => {
+        const dc = el("div", "scanner-plan-card");
+        const dBadge = d.approval_code === "APPROVED" ? "badge badge-ok" : d.approval_code === "OTHER" ? "badge badge-neutral" : "badge badge-warn";
+        const dh = el("div", "scanner-plan-head");
+        dh.appendChild(el("strong", null, d.amount_rub !== null && d.amount_rub !== undefined ? fmtDecShort(d.amount_rub, 2) + " ₽ на акцию" : "Размер в пакете/тексте"));
+        dh.appendChild(el("span", dBadge, String(d.approval_label_ru || d.approval_code || "Статус проверить")));
+        dc.appendChild(dh);
+        appendFundKvGrid(dc, [
+          ["Дата ВОСА", String(d.vosa_date || "—")],
+          ["Последний день покупки (расч. T+1)", String(d.last_buy_date || "—")],
+          ["Дата реестра", String(d.reg_date || "—")],
+          ["Код статуса", String(d.approval_code || "—")]
+        ]);
+        dc.appendChild(el("div", "scanner-plan-reason", String(d.status_text || "")));
+        dGrid.appendChild(dc);
+      });
+      wrap.appendChild(dGrid);
+    }
+
+    const detF = el("details", "scanner-notes-details");
+    detF.appendChild(el("summary", null, "Проверенные факты, риски, ближайшие события и правила интерпретации — открыть"));
+    if (Array.isArray(fc.verified_facts) && fc.verified_facts.length) {
+      detF.appendChild(el("div", "scanner-ind-meta", "Проверенные факты (первичные источники):"));
+      const ulF = el("ul", "scanner-mini-list");
+      fc.verified_facts.forEach((fx) => ulF.appendChild(el("li", null, String(fx.date || "") + " — " + String(fx.text || "") + (fx.url ? " [" + String(fx.url) + "]" : ""))));
+      detF.appendChild(ulF);
+    }
+    if (Array.isArray(fc.risks) && fc.risks.length) {
+      detF.appendChild(el("div", "scanner-ind-meta", "Риски:"));
+      const ulR = el("ul", "scanner-mini-list");
+      fc.risks.forEach((rk) => ulR.appendChild(el("li", null, String(rk))));
+      detF.appendChild(ulR);
+    }
+    if (Array.isArray(fc.upcoming_events) && fc.upcoming_events.length) {
+      detF.appendChild(el("div", "scanner-ind-meta", "Ближайшие события из календаря снимка:"));
+      const ulEv = el("ul", "scanner-mini-list");
+      fc.upcoming_events.forEach((ev3) => ulEv.appendChild(el("li", null, String(ev3.date || "") + " — " + String(ev3.title || ""))));
+      detF.appendChild(ulEv);
+    }
+    if (Array.isArray(fc.guardrails_ru) && fc.guardrails_ru.length) {
+      detF.appendChild(el("div", "scanner-ind-meta", "Правила интерпретации:"));
+      const ulG = el("ul", "scanner-mini-list");
+      fc.guardrails_ru.forEach((g) => ulG.appendChild(el("li", null, String(g))));
+      detF.appendChild(ulG);
+    }
+    wrap.appendChild(detF);
+    parent.appendChild(wrap);
+  }
+
   function renderScannerDetail(detailHost, it) {
     clearNode(detailHost);
     if (!it) {
@@ -1025,6 +1306,7 @@
           ". " + String(it.dividend_source_status_ru || "")
       )
     );
+    renderFundCardBlock(detailHost, it);
     renderFactorMoexBlock(detailHost, it);
 
     const conf = it.confluence || {};
@@ -1163,7 +1445,14 @@
     noteNode.textContent =
       "Оценивается " + String(ms.tracked_count || 0) + " акций EQIN (целевой охват топ-" + String(ms.target_universe_size || 100) +
       " по обороту ОС; кандидатов в БД: " + String(ms.candidates_in_db || 0) + ", пропущено по разогреву: " + String(ms.skipped_warmup_count || 0) + "). " +
-      mcftrTxt + (ms.universe_note_ru || "");
+      mcftrTxt + (ms.universe_note_ru || "") +
+      (ms.fund_overview && ms.fund_overview.available
+        ? " Фундамент/брокеры — снимок от " + String(ms.fund_overview.as_of_date || "—") + " (confluence: " + String(ms.fund_overview.confluence_count || 0) +
+          ", флагов ловушки: " + String(ms.fund_overview.trap_flag_count || 0) + "); меры биржи MOEX — " +
+          (ms.fund_overview.live_exchange_meta && ms.fund_overview.live_exchange_meta.live_docs_present
+            ? "LIVE из официальных уведомлений ISS в БД (обновление каждые 30 мин)."
+            : "live-уведомления ещё не загружены в БД (нули live НЕ означают отсутствие мер!).")
+        : "");
 
     renderScannerBreadthCards(breadthHost, ms);
 
@@ -1182,11 +1471,41 @@
       }
       if (mode === "vetoed") return Array.isArray(it.veto_flags) && it.veto_flags.length > 0;
       if (mode === "div_verified") return Number(it.dividend_events_known_total || 0) > 0;
+      if (mode === "fund_confluence") return Boolean(it.fund_sent && it.fund_sent.fund_regime && it.fund_sent.fund_regime.code === "FUND_MOOD_CONFLUENCE");
+      if (mode === "no_exchange_stress") {
+        if (!it.fund_sent || it.fund_sent.live_disc_30d === null || it.fund_sent.live_disc_30d === undefined) return true;
+        return Number(it.fund_sent.live_disc_30d || 0) + Number(it.fund_sent.live_halt_30d || 0) === 0;
+      }
+      if (mode === "no_fund_trap") {
+        if (!it.fund_sent || !it.fund_sent.available) return true;
+        return !it.fund_sent.has_trap_flag;
+      }
       return true;
     });
 
     const sortMode = $("scanner-sort-mode").value;
-    if (sortMode === "factor_moex") {
+    if (sortMode === "fund_score") {
+      filtered.sort((a, b) => {
+        const fa = a.fund_sent && a.fund_sent.fund_score !== null && a.fund_sent.fund_score !== undefined ? Number(a.fund_sent.fund_score) : -1;
+        const fb = b.fund_sent && b.fund_sent.fund_score !== null && b.fund_sent.fund_score !== undefined ? Number(b.fund_sent.fund_score) : -1;
+        if (fa !== fb) return fb - fa;
+        return String(a.ticker).localeCompare(String(b.ticker));
+      });
+    } else if (sortMode === "mood_ba") {
+      filtered.sort((a, b) => {
+        const ma = a.fund_sent && a.fund_sent.mood_ba_now !== null && a.fund_sent.mood_ba_now !== undefined ? Number(a.fund_sent.mood_ba_now) : -1;
+        const mb = b.fund_sent && b.fund_sent.mood_ba_now !== null && b.fund_sent.mood_ba_now !== undefined ? Number(b.fund_sent.mood_ba_now) : -1;
+        if (ma !== mb) return mb - ma;
+        return String(a.ticker).localeCompare(String(b.ticker));
+      });
+    } else if (sortMode === "noise_low") {
+      filtered.sort((a, b) => {
+        const na = a.fund_sent && a.fund_sent.noise_score_snap !== null && a.fund_sent.noise_score_snap !== undefined ? Number(a.fund_sent.noise_score_snap) : 1000000;
+        const nb = b.fund_sent && b.fund_sent.noise_score_snap !== null && b.fund_sent.noise_score_snap !== undefined ? Number(b.fund_sent.noise_score_snap) : 1000000;
+        if (na !== nb) return na - nb;
+        return String(a.ticker).localeCompare(String(b.ticker));
+      });
+    } else if (sortMode === "factor_moex") {
       filtered.sort((a, b) => {
         const fa = a.factor_moex && a.factor_moex.factor_rank !== null && a.factor_moex.factor_rank !== undefined ? Number(a.factor_moex.factor_rank) : 1000000;
         const fb = b.factor_moex && b.factor_moex.factor_rank !== null && b.factor_moex.factor_rank !== undefined ? Number(b.factor_moex.factor_rank) : 1000000;
@@ -1261,6 +1580,13 @@
       if (it.veto_flags && it.veto_flags.length) labelCell.appendChild(el("span", "badge badge-danger", "вето: " + String(it.veto_flags.length)));
       else if (it.setup_hint_code) labelCell.appendChild(el("span", "badge badge-neutral", String(it.setup_hint_code) + " D1"));
       if (Number(it.dividend_events_known_total || 0) === 0) labelCell.appendChild(el("span", "badge badge-warn", "див. фид пуст"));
+      if (it.fund_sent && it.fund_sent.available) {
+        const fs = it.fund_sent;
+        labelCell.appendChild(el("div", "muted", "F " + (fs.fund_score !== null && fs.fund_score !== undefined ? fmtDecShort(fs.fund_score, 1) : "н/д") +
+          " · M " + (fs.mood_ba_now !== null && fs.mood_ba_now !== undefined ? fmtDecShort(fs.mood_ba_now, 1) : "null") +
+          " · шум " + (fs.noise_score_snap !== null && fs.noise_score_snap !== undefined ? fmtDecShort(fs.noise_score_snap, 0) : "—")));
+        if (fs.fund_regime) labelCell.appendChild(el("span", fundBadgeClass(fs.fund_regime.code), String(fs.fund_regime.badge_ru || "")));
+      }
 
       const fCell = el("div");
       if (it.factor_moex && it.factor_moex.factor_rank !== null && it.factor_moex.factor_rank !== undefined) {
@@ -1296,6 +1622,8 @@
         rows
       )
     );
+
+    renderSectorFundMedians(host, ms);
 
     const selItem = ms.items.find((x) => String(x.ticker) === selectedTicker) || filtered[0];
     renderScannerDetail(detailHost, selItem);
@@ -4725,8 +5053,7 @@
       renderMarketScanner();
     });
     $("scanner-ticker-select").addEventListener("change", function () {
-      state.scannerSelectedTicker = $("scanner-ticker-select").value || null;
-      renderMarketScanner();
+      selectScannerTicker($("scanner-ticker-select").value || null, false);
     });
     $("btn-signals-refresh").addEventListener("click", function () {
       state.signalsOffset = 0;

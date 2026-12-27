@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $keyPath = Join-Path $env:USERPROFILE '.ssh\yandex_key'
-$vpsHost = '153.51.188.176'
+$vpsHost = '153.51.182.81'
 $ipFile = Join-Path ([Environment]::GetFolderPath('Desktop')) 'MOEX_VPS_IP.txt'
 if (Test-Path -LiteralPath $ipFile) {
     foreach ($rawLine in Get-Content -LiteralPath $ipFile -Encoding UTF8) {

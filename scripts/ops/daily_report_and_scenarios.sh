@@ -4,6 +4,7 @@
 #   1) sync completed MOEX ISS daily bars (equities top-100 by official ADV20 session=3 + MCFTR + RUSFAR)
 #   1b) sync corporate actions (ISS splits + T-Invest dividends, PIT factors)
 #   1c) sync MOEX sector index compositions (ISS analytics -> index_constituents_history append-only)
+#   1d) sync MOEX official exchange notices 35d backfill (ISS /sitenews -> documents append-only)
 #   2) build daily paper report (JSON + Markdown) for report day in Europe/Moscow + Telegram digest
 #      REPORT_DATE_MODE=today (default, post-close main-session digest) | yesterday (full closed calendar day)
 #      REPORT_DATE=YYYY-MM-DD overrides both when explicitly set
@@ -65,6 +66,12 @@ fi
 echo "=== [$(date -u +%FT%TZ)] step 1c/4: sync MOEX sector index members (ISS analytics) ==="
 if ! docker compose run --rm --no-deps -T app python scripts/sync_moex_sectors.py < /dev/null; then
   echo "STEP 1c FAILED (MOEX sectors sync)" >&2
+  RC_ALL=1
+fi
+
+echo "=== [$(date -u +%FT%TZ)] step 1d/4: sync MOEX official exchange notices (ISS /sitenews) ==="
+if ! docker compose run --rm --no-deps -T app python scripts/sync_moex_exchange_measures.py --list-days-back 35 --max-bodies 600 < /dev/null; then
+  echo "STEP 1d FAILED (MOEX exchange notices sync)" >&2
   RC_ALL=1
 fi
 

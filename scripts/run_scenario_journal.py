@@ -66,6 +66,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.mode == "context":
             out = build_context_snapshot(engine, tickers=tickers, class_code=args.class_code)
+            svc = PostgresAnalyticsService(engine, load_default_paper_acceptance=False)
+            out["fund_sentiment_by_ticker"] = asyncio.run(svc.get_fund_cards_for_tickers(tickers))
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
 

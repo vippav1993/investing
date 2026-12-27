@@ -25,6 +25,12 @@ SEND_DAILY_TELEGRAM="${SEND_DAILY_TELEGRAM:-1}"
 REPORT_DATE_MODE="${REPORT_DATE_MODE:-today}"
 FORCE_WEEKLY_REPORT="${FORCE_WEEKLY_REPORT:-0}"
 RUN_DETERMINISTIC_RUBRIC="${RUN_DETERMINISTIC_RUBRIC:-0}"
+# Wide market monitoring universe: top-100 pure MOEX equities (INSTRID == 'EQIN') by 20-session main-session turnover VALUE.
+# Explicit list is a baseline/fallback; --top-eqin also re-ranks dynamically by current ISS turnover VALUE so liquidity rotation is tracked.
+# 420 calendar days (~285 trading bars) provide warmup for SMA200, ROC60 and Ichimoku(9,26,52) (% stocks above MA200).
+MONITOR_TICKERS="${MONITOR_TICKERS:-GAZP,SBER,LKOH,YDEX,T,VKCO,PLZL,NVTK,OZON,VTBR,SMLT,ROSN,GMKN,X5,TATN,CNRU,MGNT,ALRS,SNGSP,MAGN,AFLT,CHMF,POSI,TRNFP,RUAL,AFKS,NLMK,SVCB,MOEX,PHOR,SBERP,MTSS,IRAO,SPBE,HYDR,SNGS,TATNP,HEAD,DOMRF,FIXR,SIBN,RAGR,MTLR,TRMK,FLOT,RTKM,LSRG,FEES,FESH,WUSH,SOFL,SGZH,ASTR,RNFT,LENT,VSEH,IVAT,DELI,BSPB,ENPG,SELG,CBOM,UPRO,BELU,RENI,MDMG,PRMD,UGLD,BANEP,SFIN,OZPH,MBNK,AQUA,UWGN,RASP,MTLRP,DATA,BAZA,MVID,GLRX,NMTP,LSNGP,MSNG,RTKMP,BTBR,ETLN,UNAC,MRKC,IRKT,MRKV,MSRS,MRKP,MGKL,DIAS,MRKU,TGKA,LEAS,GEMC,KMAZ,BANE}"
+TOP_EQIN_N="${TOP_EQIN_N:-100}"
+MONITOR_DAYS_BACK="${MONITOR_DAYS_BACK:-420}"
 
 if [ -n "${REPORT_DATE:-}" ]; then
   REPORT_DAY="$REPORT_DATE"
@@ -40,9 +46,15 @@ if [ "$SEND_DAILY_TELEGRAM" = "1" ]; then
   TG_ARGS=(--send-telegram)
 fi
 
-echo "=== [$(date -u +%FT%TZ)] step 1/4: sync completed ISS daily bars ==="
-if ! docker compose run --rm --no-deps -T app python scripts/sync_daily_iss_bars.py --tickers "$RUBRIC_TICKERS" --days-back 60 < /dev/null; then
+echo "=== [$(date -u +%FT%TZ)] step 1/4: sync completed ISS daily bars (top-${TOP_EQIN_N} EQIN universe, ${MONITOR_DAYS_BACK}d) ==="
+if ! docker compose run --rm --no-deps -T app python scripts/sync_daily_iss_bars.py --tickers "$MONITOR_TICKERS" --top-eqin "$TOP_EQIN_N" --days-back "$MONITOR_DAYS_BACK" < /dev/null; then
   echo "STEP 1 FAILED (ISS daily sync)" >&2
+  RC_ALL=1
+fi
+
+echo "=== [$(date -u +%FT%TZ)] step 1b/4: sync corporate actions (splits ISS + dividends T-Invest read-only, PIT price factors) ==="
+if ! docker compose run --rm --no-deps -T app python scripts/sync_corporate_actions.py < /dev/null; then
+  echo "STEP 1b FAILED (corporate actions sync)" >&2
   RC_ALL=1
 fi
 

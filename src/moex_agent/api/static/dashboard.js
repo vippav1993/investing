@@ -67,6 +67,7 @@
     scenarioBarsCache: {},
     scenarioChartLoading: {},
     lastScenarioDetailSig: null,
+    scannerSelectedTicker: null,
     autoRefreshEnabled: true,
     autoRefreshInFlight: false,
   };
@@ -390,6 +391,7 @@
     } catch (err) {
       state.contextData = null;
       renderAccountOptions();
+      renderMarketScanner();
       renderTodayHero();
       const ksBadge = $("ks-badge");
       ksBadge.className = "badge badge-warn";
@@ -500,6 +502,7 @@
         data.health.note + " Недоступные потоковые поля: " + data.health.unavailable_telemetry.join(", ") + ".";
     }
     renderAccountOptions();
+    renderMarketScanner();
   }
 
   function renderAccountOptions() {
@@ -531,6 +534,565 @@
     } else if (!cur) {
       sel.value = "";
     }
+  }
+
+  function numOrNull(v) {
+    if (v === null || v === undefined || v === "") return null;
+    const n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+
+  function scannerPct(v, digits) {
+    return v !== null && v !== undefined ? fmtDecShort(v, digits === undefined ? 2 : digits) + " %" : "—";
+  }
+
+  function scannerSignedPct(v, digits) {
+    return v !== null && v !== undefined ? fmtSignedDecShort(v, digits === undefined ? 2 : digits) + " %" : "—";
+  }
+
+  function scannerVetoCodeRu(code) {
+    const map = {
+      LOW_LIQUIDITY: "Оборот ОС < 100 млн ₽/день",
+      DIV_WINDOW_LONG: "Дивидендное окно лонга (≤ 3 календ. дней до ex_cal)",
+      DIV_WINDOW_SHORT: "Дивидендное окно шорта (≤ 7 календ. дней до ex_cal)"
+    };
+    return map[code] || String(code);
+  }
+
+  function scannerMedian(values) {
+    const arr = values.filter((x) => isFinite(x)).slice().sort((a, b) => a - b);
+    if (!arr.length) return null;
+    const mid = Math.floor(arr.length / 2);
+    return arr.length % 2 ? arr[mid] : (arr[mid - 1] + arr[mid]) / 2;
+  }
+
+  function renderScannerBreadthCards(breadthHost, ms) {
+    clearNode(breadthHost);
+    const b = ms.breadth;
+    if (!b) {
+      breadthHost.appendChild(el("p", "empty-state", "Данные ширины рынка пока недоступны в снимке."));
+      return;
+    }
+    const p200 = numOrNull(b.pct_above_ma200);
+    addMetricCard(
+      breadthHost,
+      "% акций выше SMA200",
+      p200 !== null ? fmtDecShort(b.pct_above_ma200, 1) + " %" : "н/д",
+      b.n_above_ma200 + " из " + b.n_with_ma200 + " с историей MA200 (всего " + b.n_total + ")",
+      p200 !== null && p200 >= 60 ? "pos-text" : p200 !== null && p200 < 40 ? "neg-text" : null,
+      p200 !== null && p200 >= 60 ? "card-pos" : p200 !== null && p200 < 40 ? "card-neg" : "",
+      b.note_ru || ""
+    );
+    addMetricCard(
+      breadthHost,
+      "Выше MA50 / MA20",
+      fmtDecShort(b.pct_above_ma50, 1) + "% / " + fmtDecShort(b.pct_above_ma20, 1) + "%",
+      "Средний и короткий режим по выборке",
+      null,
+      "card-warn",
+      null
+    );
+    addMetricCard(
+      breadthHost,
+      "MACD > 0 / Supertrend +",
+      fmtDecShort(b.pct_macd_hist_pos, 0) + "% / " + fmtDecShort(b.pct_supertrend_bull, 0) + "%",
+      "RSI > 50: " + fmtDecShort(b.pct_rsi_above_50, 0) + "% бумаг",
+      null,
+      null,
+      null
+    );
+    addMetricCard(
+      breadthHost,
+      "Растущие / падающие за день",
+      String(b.advancers_1d) + " / " + String(b.decliners_1d),
+      "Макс. 20д: " + String(b.n_new_20d_high) + " · мин. 20д: " + String(b.n_new_20d_low),
+      null,
+      null,
+      null
+    );
+    addMetricCard(
+      breadthHost,
+      "Ликвидность ≥ 100 млн ₽/день",
+      String(b.n_liquid_ge_100m) + " из " + String(b.n_total),
+      "Под вето низкой ликвидности: " + String(b.n_low_liquidity_veto),
+      null,
+      Number(b.n_low_liquidity_veto) > Number(b.n_liquid_ge_100m) ? "card-warn" : "card-pos",
+      null
+    );
+    addMetricCard(
+      breadthHost,
+      "Идеи Long класса A / A–B",
+      String(b.n_long_a) + " / " + String(b.n_long_a_b),
+      "Short A (не торгуется): " + String(b.n_short_a_info_only) + " · балл ≠ вероятность",
+      null,
+      null,
+      null
+    );
+  }
+
+  function renderScannerRsAtrMap(mapHost, items, selectedTicker) {
+    clearNode(mapHost);
+    const pts = [];
+    items.forEach((it) => {
+      const x = numOrNull(it.rs_vs_mcftr_20d_pct);
+      const y = numOrNull(it.atr14_pct);
+      if (x !== null && y !== null) pts.push({ ticker: String(it.ticker), x: x, y: y, item: it });
+    });
+    if (!pts.length) {
+      mapHost.appendChild(el("p", "empty-state", "Недостаточно истории (20 баров и ATR14) для построения карты RS × ATR."));
+      return;
+    }
+    const W = 920;
+    const H = 360;
+    const left = 58;
+    const right = 26;
+    const top = 26;
+    const bottom = 46;
+    const pw = W - left - right;
+    const ph = H - top - bottom;
+    let maxAbsX = 5;
+    let maxY = 3;
+    pts.forEach((p) => {
+      maxAbsX = Math.max(maxAbsX, Math.abs(p.x) * 1.12);
+      maxY = Math.max(maxY, p.y * 1.12);
+    });
+    const xMin = -maxAbsX;
+    const xMax = maxAbsX;
+    const yMin = 0;
+    const yMax = maxY;
+    const spanX = xMax - xMin || 1;
+    const spanY = yMax - yMin || 1;
+
+    const svg = svgEl("svg", {
+      viewBox: "0 0 " + W + " " + H,
+      class: "scanner-rs-atr-svg",
+      role: "img",
+      "aria-label": "Карта относительной силы к MCFTR за 20 дней против волатильности ATR14 процент"
+    });
+
+    for (let i = 0; i <= 5; i += 1) {
+      const xv = xMin + (spanX * i) / 5;
+      const px = left + (pw * i) / 5;
+      svg.appendChild(svgEl("line", { x1: px, y1: top, x2: px, y2: top + ph, class: "sc-grid-line" }));
+      svg.appendChild(svgEl("text", { x: px, y: top + ph + 16, "text-anchor": "middle", class: "sc-axis-text" }, (xv > 0 ? "+" : "") + xv.toFixed(1)));
+    }
+    for (let j = 0; j <= 4; j += 1) {
+      const yv = yMin + (spanY * j) / 4;
+      const py = top + ph - (ph * j) / 4;
+      svg.appendChild(svgEl("line", { x1: left, y1: py, x2: left + pw, y2: py, class: "sc-grid-line" }));
+      svg.appendChild(svgEl("text", { x: left - 8, y: py + 4, "text-anchor": "end", class: "sc-axis-text" }, yv.toFixed(1)));
+    }
+    svg.appendChild(svgEl("line", { x1: left, y1: top + ph, x2: left + pw, y2: top + ph, class: "sc-axis-line" }));
+    svg.appendChild(svgEl("line", { x1: left, y1: top, x2: left, y2: top + ph, class: "sc-axis-line" }));
+
+    const zeroPx = left + ((0 - xMin) / spanX) * pw;
+    svg.appendChild(svgEl("line", { x1: zeroPx, y1: top, x2: zeroPx, y2: top + ph, class: "sc-zero-line" }));
+    const medY = scannerMedian(pts.map((p) => p.y));
+    if (medY !== null) {
+      const medPy = top + ((yMax - medY) / spanY) * ph;
+      svg.appendChild(svgEl("line", { x1: left, y1: medPy, x2: left + pw, y2: medPy, class: "sc-med-line" }));
+      svg.appendChild(svgEl("text", { x: left + pw - 4, y: medPy - 5, "text-anchor": "end", class: "sc-axis-text" }, "медиана ATR% " + medY.toFixed(2)));
+    }
+
+    svg.appendChild(svgEl("text", { x: left + 8, y: top + 15, class: "sc-quad-text" }, "Отстают от рынка (левая половина) · выше рынка (правая)"));
+    svg.appendChild(svgEl("text", { x: left + pw / 2, y: H - 6, "text-anchor": "middle", class: "sc-axis-title" }, "Избыточная доходность к MCFTR за 20 баров, п.п. (акция скорректирована / MCFTR)"));
+    svg.appendChild(svgEl("text", { x: 14, y: top - 8, class: "sc-axis-title" }, "ATR%"));
+
+    pts.forEach((p) => {
+      const cx = left + ((p.x - xMin) / spanX) * pw;
+      const cy = top + ((yMax - p.y) / spanY) * ph;
+      const isSel = p.ticker === selectedTicker;
+      const cls = (p.x >= 0 ? "rs-atr-dot-up" : "rs-atr-dot-down") + (isSel ? " rs-atr-dot-selected" : "");
+      const circle = svgEl("circle", { cx: cx.toFixed(1), cy: cy.toFixed(1), r: isSel ? 7 : 5, class: cls });
+      const title = svgEl(
+        "title",
+        null,
+        p.ticker + ": RS20 " + (p.x > 0 ? "+" : "") + p.x.toFixed(2) + " п.п., ATR " + p.y.toFixed(2) +
+          "% · L " + String(p.item.long_score) + " / S " + String(p.item.short_score) +
+          " · " + String(p.item.label_long_ru || "") + " — клик для открытия карточки"
+      );
+      circle.appendChild(title);
+      circle.addEventListener("click", function () {
+        selectScannerTicker(p.ticker, true);
+      });
+      svg.appendChild(circle);
+    });
+
+    const byX = pts.slice().sort((a, b) => b.x - a.x);
+    const labelSet = [];
+    byX.slice(0, 4).forEach((p) => labelSet.push(p));
+    byX.slice(-4).forEach((p) => {
+      if (!labelSet.some((q) => q.ticker === p.ticker)) labelSet.push(p);
+    });
+    const placedLabels = [];
+    labelSet.forEach((p, idx) => {
+      const cx = left + ((p.x - xMin) / spanX) * pw;
+      const cy = top + ((yMax - p.y) / spanY) * ph;
+      const offsets = [idx % 2 === 0 ? -10 : 14, idx % 2 === 0 ? 14 : -10, -22, 22];
+      for (let k = 0; k < offsets.length; k += 1) {
+        const lx = cx + 7;
+        const ly = cy + offsets[k];
+        const clash = placedLabels.some((q) => Math.abs(q[0] - lx) < 48 && Math.abs(q[1] - ly) < 13);
+        if (!clash) {
+          placedLabels.push([lx, ly]);
+          svg.appendChild(svgEl("text", { x: lx, y: ly, class: "rs-atr-label" }, p.ticker));
+          break;
+        }
+      }
+    });
+
+    mapHost.appendChild(svg);
+  }
+
+  function selectScannerTicker(ticker, shouldScroll) {
+    state.scannerSelectedTicker = ticker ? String(ticker) : null;
+    renderMarketScanner();
+    if (shouldScroll) {
+      const box = $("scanner-detail-box");
+      if (box && typeof box.scrollIntoView === "function") {
+        box.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    }
+  }
+
+  function renderScoreBlockCard(parent, title, score, labelRu, blocks, penPoints, penalties, vetoFlags, extraNote, cls) {
+    const card = el("div", "scanner-score-card " + cls);
+    card.appendChild(el("div", "metric-label", title));
+    const valLine = el("div", "scanner-score-value", String(score) + " / 100");
+    card.appendChild(valLine);
+    const badgeCls = vetoFlags.length ? "badge badge-danger" : String(labelRu).indexOf("A:") === 0 ? "badge badge-ok" : String(labelRu).indexOf("B:") === 0 ? "badge badge-accent" : "badge badge-neutral";
+    card.appendChild(el("span", badgeCls, labelRu));
+    if (vetoFlags.length) {
+      const ulV = el("ul", "scanner-mini-list");
+      vetoFlags.forEach((v) => ulV.appendChild(el("li", null, "Вето: " + scannerVetoCodeRu(v))));
+      card.appendChild(ulV);
+    }
+    if (blocks) {
+      const ul = el("ul", "scanner-mini-list");
+      ul.appendChild(el("li", null, "1. Тренд: " + String(blocks.trend || 0) + " / 30"));
+      ul.appendChild(el("li", null, "2. Моментум и тайминг: " + String(blocks.momentum || 0) + " / 20"));
+      ul.appendChild(el("li", null, "3. Локация и структура: " + String(blocks.location || 0) + " / 20"));
+      ul.appendChild(el("li", null, "4. Объём и денежный поток: " + String(blocks.volume || 0) + " / 15"));
+      ul.appendChild(el("li", null, "5. Рынок, RS и H1: " + String(blocks.market_sector_h1 || 0) + " / 15"));
+      card.appendChild(ul);
+    }
+    card.appendChild(el("div", "scanner-ind-meta", "Штрафы суммарно: −" + String(penPoints || 0) + " (после суммирования базовых блоков, итог зажат в 0–100, при вето ≤ 45)."));
+    if (penalties && penalties.length) {
+      const ulP = el("ul", "scanner-mini-list");
+      penalties.forEach((p) => {
+        ulP.appendChild(el("li", null, String(p.points) + " · " + String(p.reason_ru)));
+      });
+      card.appendChild(ulP);
+    }
+    if (extraNote) card.appendChild(el("div", "scanner-ind-meta", extraNote));
+    parent.appendChild(card);
+  }
+
+  function fmtPriceRub(v) {
+    const n = numOrNull(v);
+    if (n === null) return "—";
+    return fmtDecShort(v, Math.abs(n) < 10 ? 4 : 2);
+  }
+
+  function appendScannerPlanTable(parent, plans) {
+    const grid = el("div", "scanner-plan-grid");
+    plans.forEach((pl) => {
+      if (!pl) return;
+      const card = el("div", "scanner-plan-card");
+      const topRow = el("div", "scanner-plan-head");
+      topRow.appendChild(el("strong", null, String(pl.entry_mode_ru || "План")));
+      const stBadgeCls = pl.decision === "NO_TRADE" ? "badge badge-danger" : pl.decision === "WATCH" ? "badge badge-warn" : "badge badge-ok";
+      topRow.appendChild(el("span", stBadgeCls, String(pl.decision_label_ru || pl.decision)));
+      card.appendChild(topRow);
+
+      const kv = el("div", "scanner-plan-kv");
+      const items = [
+        ["Вход-ориентир", pl.entry_ref !== null && pl.entry_ref !== undefined ? fmtPriceRub(pl.entry_ref) + " ₽" : "—"],
+        ["Стоп", pl.stop_loss !== null && pl.stop_loss !== undefined ? fmtPriceRub(pl.stop_loss) + " ₽ (" + fmtDecShort(pl.stop_distance_atr, 2) + " ATR)" : "—"],
+        ["Цель TP1", pl.tp1 !== null && pl.tp1 !== undefined ? fmtPriceRub(pl.tp1) + " ₽ (R:R " + fmtDecShort(pl.rr_to_tp1, 2) + ")" : "—"],
+        ["Цель TP2", pl.tp2 !== null && pl.tp2 !== undefined ? fmtPriceRub(pl.tp2) + " ₽" : "—"],
+        ["Размер позиции", String(pl.position_lots) + " лот (" + String(pl.position_shares) + " акц. по " + String(pl.lot_size) + ")"],
+        ["Номинал позиции", fmtDecShort(pl.notional_rub, 0) + " ₽"],
+        ["Эффективный риск", fmtDecShort(pl.effective_risk_rub, 0) + " ₽ (" + fmtDecShort(pl.effective_risk_pct_equity, 2) + " %)"]
+      ];
+      items.forEach((pair) => {
+        const box = el("div", "scanner-plan-kv-item");
+        box.appendChild(el("div", "scanner-plan-kv-label", pair[0]));
+        box.appendChild(el("div", "scanner-plan-kv-val", pair[1]));
+        kv.appendChild(box);
+      });
+      card.appendChild(kv);
+      card.appendChild(el("div", "scanner-plan-reason", String(pl.reason_ru || "")));
+      if (pl.target_source_ru) {
+        card.appendChild(el("div", "scanner-ind-meta", "Источник цели: " + String(pl.target_source_ru) + ". " + String(pl.contour_note_ru || "")));
+      }
+      grid.appendChild(card);
+    });
+    parent.appendChild(grid);
+  }
+
+  function renderScannerDetail(detailHost, it) {
+    clearNode(detailHost);
+    if (!it) {
+      detailHost.appendChild(el("p", "empty-state", "Нет бумаги для отображения в выбранном срезе."));
+      return;
+    }
+    const head = el("div", "scanner-detail-head");
+    head.appendChild(el("div", "subsection-title", String(it.ticker) + " — детальный разбор на закрытии основной сессии " + String(it.last_session_date || "")));
+    head.appendChild(
+      el(
+        "div",
+        null,
+        "Цена ОС: " + fmtDecShort(it.price, 2) + " ₽ · день " + scannerSignedPct(it.change_1d_pct) +
+          " · 5 баров " + scannerSignedPct(it.change_5d_pct) + " · 20 баров " + scannerSignedPct(it.change_20d_pct) +
+          " · ATR14 " + scannerPct(it.atr14_pct) + " · средний оборот 20д " + fmtDecShort(it.adv_turnover_20d_mln_rub, 1) + " млн ₽/день"
+      )
+    );
+    detailHost.appendChild(head);
+    detailHost.appendChild(el("p", "scope-note", String(it.price_basis_ru || "") + ". " + String(it.turnover_basis_ru || "") + "."));
+
+    const conf = it.confluence || {};
+    const scoreGrid = el("div", "scanner-score-grid");
+    renderScoreBlockCard(
+      scoreGrid,
+      "Long — независимый балл согласия признаков (НЕ вероятность %)",
+      it.long_score,
+      String(it.label_long_ru || ""),
+      conf.blocks_long,
+      conf.penalty_long_points,
+      conf.penalties_long,
+      conf.long_veto_flags || [],
+      "Метка A/B превращается в сценарий только при R:R ≥ 1,5 и триггере входа (см. план ниже).",
+      "sc-l"
+    );
+    renderScoreBlockCard(
+      scoreGrid,
+      "SHORT — только аналитический эталон снижения (шорт в контуре запрещён)",
+      it.short_score,
+      String(it.label_short_ru || ""),
+      conf.blocks_short,
+      conf.penalty_short_points,
+      conf.penalties_short,
+      conf.short_veto_flags || [],
+      it.plan_short && it.plan_short.short_disabled_ru ? String(it.plan_short.short_disabled_ru) : "",
+      "sc-s"
+    );
+    detailHost.appendChild(scoreGrid);
+
+    detailHost.appendChild(el("p", "scope-note", "Контекст сетапа: " + String(it.setup_hint_ru || "")));
+    detailHost.appendChild(el("p", "scope-note", "Дивиденды: " + String(it.dividend_info_ru || "—")));
+    if (it.summary_ru) detailHost.appendChild(el("p", "scope-note", "Сводная лента правил: " + String(it.summary_ru)));
+
+    const notes = conf.notes_ru || [];
+    if (notes.length) {
+      const det = el("details", "scanner-notes-details");
+      det.appendChild(el("summary", null, "Оговорки методологии и доступности данных (" + String(notes.length) + ") — открыть"));
+      const ul = el("ul", "scanner-mini-list");
+      notes.forEach((n) => ul.appendChild(el("li", null, String(n))));
+      det.appendChild(ul);
+      detailHost.appendChild(det);
+    }
+
+    const lv = it.levels || {};
+    const supTxt = (lv.supports || []).map((x, i) => "S" + (i + 1) + " " + fmtDecShort(x, 2)).join(" · ") || "нет ближе 0,25 ATR";
+    const resTxt = (lv.resistances || []).map((x, i) => "R" + (i + 1) + " " + fmtDecShort(x, 2)).join(" · ") || "открытое пространство выше";
+    detailHost.appendChild(el("p", "scope-note", "Структурные уровни (свинги k=3, 120 баров, кластер 0,45 ATR): поддержки — " + supTxt + " | сопротивления — " + resTxt));
+
+    const plLong = it.plan_long || {};
+    const pAtL = plLong.at_close || {};
+    detailHost.appendChild(
+      el(
+        "div",
+        "subsection-title",
+        "План LONG (условный, не рыночный ордер): эталонный капитал " + fmtDecShort(pAtL.equity_ref_rub, 0) + " ₽, риск " +
+          fmtDecShort(pAtL.risk_pct_ref, 2) + " % на сделку, потолок номинала " + fmtDecShort(pAtL.max_pos_notional_pct_ref, 0) +
+          " % позиции, лот = " + String(pAtL.lot_size || 1) + " акций. " + String(pAtL.contour_note_ru || "")
+      )
+    );
+    appendScannerPlanTable(detailHost, [plLong.at_close, plLong.on_pullback]);
+
+    const plShort = it.plan_short || {};
+    detailHost.appendChild(el("div", "subsection-title", "Эталон SHORT (информационно — шорт в контуре запрещён): те же правила стопа и R:R для оценки риска падения"));
+    appendScannerPlanTable(detailHost, [plShort.at_close, plShort.on_pullback]);
+
+    detailHost.appendChild(
+      el(
+        "div",
+        "subsection-title",
+        "Библиотека всех 20 индикаторов (зелёная полоса — «в компактной сборке из 8», серая — «справочно, группа уже представлена» — антидублирование групп)"
+      )
+    );
+    const groupsOrder = [
+      ["trend", "Тренд"],
+      ["oscillator", "Осцилляторы"],
+      ["volume", "Объём и денежный поток"],
+      ["volatility", "Волатильность и диапазон"],
+      ["relative_strength", "Относительная сила к индексу"],
+      ["market_breadth", "Ширина рынка"]
+    ];
+    const inds = Array.isArray(it.indicators) ? it.indicators.slice().sort((a, b) => Number(a.index) - Number(b.index)) : [];
+    groupsOrder.forEach((g) => {
+      const cardsInGroup = inds.filter((c) => c.group === g[0]);
+      if (!cardsInGroup.length) return;
+      detailHost.appendChild(el("div", "scanner-group-title", g[1] + " (" + String(cardsInGroup.length) + ")"));
+      const grid = el("div", "scanner-ind-grid");
+      cardsInGroup.forEach((c) => {
+        const isEns = c.role_in_ensemble === "ensemble";
+        const card = el("div", "scanner-ind-card" + (isEns ? " scanner-ind-ens" : ""));
+        const title = el("div", "scanner-ind-title", "№" + String(c.index) + ". " + String(c.name_ru));
+        title.appendChild(el("span", "scanner-role-badge " + (isEns ? "scanner-role-ens" : "scanner-role-ref"), isEns ? "В сборке" : "Справочно"));
+        card.appendChild(title);
+        card.appendChild(el("div", "scanner-ind-val", String(c.value_text_ru || "")));
+        const tone = c.signal_tone === "up" ? "pos-text" : c.signal_tone === "down" ? "neg-text" : "muted";
+        card.appendChild(el("div", tone, String(c.signal_ru || "")));
+        card.appendChild(el("div", null, String(c.interpretation_ru || "")));
+        if (c.role_reason_ru) card.appendChild(el("div", "scanner-ind-meta", String(c.role_reason_ru)));
+        grid.appendChild(card);
+      });
+      detailHost.appendChild(grid);
+    });
+  }
+
+  function renderMarketScanner() {
+    const host = $("market-scanner-panel");
+    const noteNode = $("market-scanner-note");
+    const breadthHost = $("scanner-breadth-cards");
+    const mapHost = $("scanner-rs-atr-map");
+    const detailHost = $("scanner-detail-box");
+    const tickerSel = $("scanner-ticker-select");
+    if (!host || !noteNode || !breadthHost || !mapHost || !detailHost || !tickerSel) return;
+    clearNode(host);
+    clearNode(breadthHost);
+    clearNode(mapHost);
+    clearNode(detailHost);
+    const ms = state.token && state.contextData ? state.contextData.market_scanner : null;
+    if (!ms || !Array.isArray(ms.items)) {
+      noteNode.textContent = state.token
+        ? "Сканер рынка по контексту сейчас недоступен — обновите страницу позже (прежние строки скрыты)."
+        : "Подключите токен — появится сканер топ-100 акций MOEX с библиотекой из 20 индикаторов.";
+      breadthHost.appendChild(el("div", "empty-state cards-empty", "Ширина рынка скрыта: нет подтверждённого снимка от сервера."));
+      mapHost.appendChild(el("p", "empty-state", "Карта скрыта: нет подтверждённого снимка."));
+      detailHost.appendChild(el("p", "empty-state", "Карточка акции скрыта: нет подтверждённого снимка."));
+      host.appendChild(el("p", "empty-state", "Строки сканера скрыты: нет подтверждённого снимка рынка от сервера."));
+      clearNode(tickerSel);
+      const opt0 = el("option", null, "— Лучшая в текущем срезе —");
+      opt0.value = "";
+      tickerSel.appendChild(opt0);
+      return;
+    }
+
+    const mcftrTxt = ms.mcftr_change_5d_pct !== null && ms.mcftr_change_5d_pct !== undefined
+      ? "MCFTR за 5 баров: " + fmtSignedDecShort(ms.mcftr_change_5d_pct, 2) + " %, за 20 баров: " + fmtSignedDecShort(ms.mcftr_change_20d_pct, 2) + " %. "
+      : "MCFTR сейчас недоступен. ";
+    noteNode.textContent =
+      "Оценивается " + String(ms.tracked_count || 0) + " акций EQIN (целевой охват топ-" + String(ms.target_universe_size || 100) +
+      " по обороту ОС; кандидатов в БД: " + String(ms.candidates_in_db || 0) + ", пропущено по разогреву: " + String(ms.skipped_warmup_count || 0) + "). " +
+      mcftrTxt + (ms.universe_note_ru || "");
+
+    renderScannerBreadthCards(breadthHost, ms);
+
+    const mode = $("scanner-filter-mode").value;
+    const filtered = ms.items.filter((it) => {
+      if (mode === "liquid") return !(it.veto_flags && it.veto_flags.indexOf("LOW_LIQUIDITY") >= 0);
+      if (mode === "setup_a") return String(it.label_long_ru || "").indexOf("A:") === 0;
+      if (mode === "setup_ab") return String(it.label_long_ru || "").indexOf("A:") === 0 || String(it.label_long_ru || "").indexOf("B:") === 0;
+      if (mode === "rs_up") return numOrNull(it.rs_vs_mcftr_20d_pct) !== null && Number(it.rs_vs_mcftr_20d_pct) > 0;
+      if (mode === "uptrend") return it.trend_label_ru === "Тренд вверх";
+      if (mode === "oversold") return numOrNull(it.rsi14) !== null && Number(it.rsi14) < 35;
+      if (mode === "vol_spike") return numOrNull(it.volume_ratio_20d) !== null && Number(it.volume_ratio_20d) >= 1.3;
+      if (mode === "squeeze") {
+        const pct = numOrNull(it.bb_width_percentile);
+        return it.squeeze_on === true || (pct !== null && pct < 20);
+      }
+      if (mode === "vetoed") return Array.isArray(it.veto_flags) && it.veto_flags.length > 0;
+      return true;
+    });
+
+    clearNode(tickerSel);
+    const defaultOpt = el("option", null, "— Лучшая в текущем срезе (" + String(filtered.length) + ") —");
+    defaultOpt.value = "";
+    tickerSel.appendChild(defaultOpt);
+    ms.items.forEach((it) => {
+      const o = el("option", null, String(it.ticker) + " · L " + String(it.long_score) + " / S " + String(it.short_score));
+      o.value = String(it.ticker);
+      tickerSel.appendChild(o);
+    });
+
+    const wanted = state.scannerSelectedTicker && ms.items.some((x) => String(x.ticker) === state.scannerSelectedTicker)
+      ? state.scannerSelectedTicker
+      : null;
+    if (!wanted && state.scannerSelectedTicker) state.scannerSelectedTicker = null;
+    const selectedTicker = wanted || (filtered.length ? String(filtered[0].ticker) : (ms.items.length ? String(ms.items[0].ticker) : null));
+    tickerSel.value = wanted || "";
+
+    renderScannerRsAtrMap(mapHost, ms.items, selectedTicker);
+
+    if (filtered.length === 0) {
+      host.appendChild(el("p", "empty-state", "Под выбранный срез сейчас ни одна акция не попадает — это честный фильтр, а не сбой сканера. Карточка первой бумаги списка показана ниже."));
+      const firstItem = ms.items.length ? ms.items[0] : null;
+      renderScannerDetail(detailHost, firstItem);
+      return;
+    }
+
+    const rows = filtered.map((it) => {
+      const tCell = el("div");
+      tCell.appendChild(el("strong", null, String(it.ticker)));
+      if (String(it.ticker) === selectedTicker) tCell.appendChild(el("span", "badge badge-accent", " выбрана"));
+      tCell.appendChild(el("div", "muted", String(it.last_session_date || "")));
+
+      const chgCell = el("div");
+      chgCell.appendChild(el("div", null, "5д: " + scannerSignedPct(it.change_5d_pct)));
+      chgCell.appendChild(el("div", "muted", "20д: " + scannerSignedPct(it.change_20d_pct)));
+
+      const trCell = el("div");
+      trCell.appendChild(el("div", null, String(it.trend_label_ru || "—")));
+      trCell.appendChild(el("div", "muted", "ADX " + (it.adx14 !== null && it.adx14 !== undefined ? fmtDecShort(it.adx14, 1) : "—")));
+
+      const rsiCell = it.rsi14 !== null && it.rsi14 !== undefined ? fmtDecShort(it.rsi14, 1) : "—";
+      const volCell = el("div");
+      volCell.appendChild(el("div", null, it.volume_ratio_20d !== null && it.volume_ratio_20d !== undefined ? fmtDecShort(it.volume_ratio_20d, 2) + "×" : "—"));
+      volCell.appendChild(el("div", "muted", it.cmf20 !== null && it.cmf20 !== undefined ? "CMF " + fmtSignedDecShort(it.cmf20, 3) : "CMF —"));
+
+      const rsCell = it.rs_vs_mcftr_20d_pct !== null && it.rs_vs_mcftr_20d_pct !== undefined ? fmtSignedDecShort(it.rs_vs_mcftr_20d_pct, 2) + " п.п." : "—";
+
+      const scoreCell = el("div");
+      scoreCell.appendChild(el("strong", null, "L " + String(it.long_score) + " / S " + String(it.short_score)));
+      const advN = numOrNull(it.adv_turnover_20d_mln_rub);
+      scoreCell.appendChild(el("div", "muted", advN !== null ? "оборот " + String(Math.round(advN)) + " млн ₽" : "оборот н/д"));
+
+      const labelCell = el("div");
+      labelCell.appendChild(el("div", null, String(it.label_long_ru || "—")));
+      if (it.veto_flags && it.veto_flags.length) labelCell.appendChild(el("span", "badge badge-danger", "вето: " + String(it.veto_flags.length)));
+      else if (it.setup_hint_code) labelCell.appendChild(el("span", "badge badge-neutral", String(it.setup_hint_code) + " D1"));
+
+      const btn = el("button", "btn btn-small", "ТА и план");
+      const tickerForClick = String(it.ticker);
+      btn.addEventListener("click", function () {
+        selectScannerTicker(tickerForClick, true);
+      });
+
+      return [
+        tCell,
+        fmtPriceRub(it.price) + " ₽",
+        chgCell,
+        trCell,
+        rsiCell,
+        volCell,
+        rsCell,
+        scoreCell,
+        labelCell,
+        btn
+      ];
+    });
+    host.appendChild(
+      buildRichTable(
+        ["Тикер / дата", "Цена ОС", "Ход (скорр.)", "Тренд / ADX", "RSI(14)", "RVOL / CMF", "RS к MCFTR 20д", "Score L / S", "Метка Long", "Карточка"],
+        rows
+      )
+    );
+
+    const selItem = ms.items.find((x) => String(x.ticker) === selectedTicker) || filtered[0];
+    renderScannerDetail(detailHost, selItem);
   }
 
   async function loadSignals() {
@@ -2854,6 +3416,41 @@
       levelLine(targetP, "sc-level-target");
     }
 
+    const allIdxByStart = {};
+    allBars.forEach((ab, idxAll) => {
+      allIdxByStart[String(ab.start_ts)] = idxAll;
+    });
+    const allCloses = allBars.map((ab) => Number(ab.raw_close));
+    const smaLinePts = (win) => {
+      const pts = [];
+      bars.forEach((b, idx) => {
+        const gi = allIdxByStart[String(b.start_ts)];
+        if (typeof gi !== "number" || gi + 1 < win) return;
+        const sliceC = allCloses.slice(gi + 1 - win, gi + 1);
+        const avg = sliceC.reduce((acc, v) => acc + v, 0) / win;
+        const cx = Math.max(padL + 2, Math.min(W - padR - 2, xForTime((startTimes[idx] + endTimes[idx]) / 2)));
+        pts.push(fmtAxisPrice(cx) + "," + fmtAxisPrice(yForPrice(avg)));
+      });
+      return pts.join(" ");
+    };
+    const p20 = smaLinePts(20);
+    const p50 = smaLinePts(50);
+    if (p20) svg.appendChild(svgEl("polyline", { points: p20, class: "sc-sma20-line" }, null));
+    if (p50) svg.appendChild(svgEl("polyline", { points: p50, class: "sc-sma50-line" }, null));
+
+    if (isFinite(recTs)) {
+      const priorBars = allBars.filter((ab) => new Date(ab.end_ts).getTime() <= recTs).slice(-20);
+      if (priorBars.length >= 5) {
+        let supP = Infinity, resP = -Infinity;
+        priorBars.forEach((ab) => {
+          supP = Math.min(supP, Number(ab.raw_low));
+          resP = Math.max(resP, Number(ab.raw_high));
+        });
+        if (isFinite(supP) && supP >= minP && supP <= maxP) levelLine(supP, "sc-sr-line");
+        if (isFinite(resP) && resP >= minP && resP <= maxP) levelLine(resP, "sc-sr-line");
+      }
+    }
+
     svg.appendChild(svgEl("line", { x1: decX, y1: padT - 4, x2: decX, y2: H - padB, class: "sc-decision-line" }));
     const lblX = decX + 4 < W - padR - 70 ? decX + 4 : Math.max(padL, decX - 70);
     svg.appendChild(svgEl("text", { x: lblX, y: 14, class: "sc-zone-label" }, "Решение →"));
@@ -3328,6 +3925,9 @@
       legend.appendChild(el("span", "sc-leg-stop", "Зона риска (стоп)"));
     }
     legend.appendChild(el("span", "sc-leg-dec", "Фиолетовая линия — момент записи решения"));
+    legend.appendChild(el("span", "sc-sma20-txt", "Оранжевая — SMA20"));
+    legend.appendChild(el("span", "sc-sma50-txt", "Бирюзовая — SMA50"));
+    legend.appendChild(el("span", "sc-sr-txt", "Серый пунктир — поддержка/сопротивление (20 баров до решения)"));
     legend.appendChild(el("span", "sc-ref-txt", "серый пунктир — опора"));
     if (item.action_code !== "WATCH") {
       legend.appendChild(el("span", "sc-lim-txt", "синий — лимит"));
@@ -3376,6 +3976,22 @@
     addMetricCard(rCards, "Цена входа → выход (модель)", inP + " → " + outP, "лимит исполнения: BUY min(лимит, open), SELL max(лимит, open)", null, null);
     addMetricCard(rCards, "MFE / MAE по барам", fmtBps(item.mfe_bps) + " / " + fmtBps(item.mae_bps), "по high/low баров после бара входа (не по тикам)", null, null);
     box.appendChild(rCards);
+
+    if (item.ta_overview) {
+      const ta = item.ta_overview;
+      const taBox = el("div", "sub-panel");
+      taBox.appendChild(el("div", "subsection-title", "Показатели и выводы теханализа на момент записи (что стоит за решением)"));
+      const taCards = el("div", "cards-grid");
+      const rrVal = item.planned_rr !== null && item.planned_rr !== undefined ? item.planned_rr : ta.planned_rr_calc;
+      const saVal = item.stop_atr_mult !== null && item.stop_atr_mult !== undefined ? item.stop_atr_mult : ta.stop_atr_mult_calc;
+      addMetricCard(taCards, item.action_code === "WATCH" ? "Плановый R:R" : "Плановый R:R (по уровням)", rrVal !== null && rrVal !== undefined ? fmtDecShort(rrVal, 2) : "—", item.planned_rr ? "сохранено в записи" : "рассчитано по зафиксированным уровням", null, null);
+      addMetricCard(taCards, "Стоп в дневных ATR", saVal !== null && saVal !== undefined ? fmtDecShort(saVal, 2) + "× ATR" : "—", item.stop_atr_mult ? "сохранено в записи" : (saVal !== null && saVal !== undefined ? "расчёт из стопа и ATR14 записи" : "для WATCH стоп не ставится"), null, null);
+      addMetricCard(taCards, "Отступ лимита от опоры", ta.entry_offset_pct_calc !== null && ta.entry_offset_pct_calc !== undefined ? fmtDecShort(ta.entry_offset_pct_calc, 2) + " %" : "—", item.action_code === "BUY" ? "насколько ниже цены последнего закрытия" : item.action_code === "SELL" ? "насколько выше цены закрытия ждём отскок" : "опорная цена решения", null, null);
+      taBox.appendChild(taCards);
+      appendStringList(taBox, "Готовые выводы по показателям теханализа", ta.bullets_ru || [], "Данных ТА нет.");
+      if (ta.note_ru) taBox.appendChild(el("p", "muted", ta.note_ru));
+      box.appendChild(taBox);
+    }
 
     box.appendChild(el("p", "scope-note", item.outcome_note_ru || ""));
 
@@ -3847,6 +4463,7 @@
     setAlert($("scenarios-error"), null);
     setAlert($("daily-report-error"), null);
     renderAccountOptions();
+    renderMarketScanner();
     renderLinkedChip();
     renderChart();
   }
@@ -3894,6 +4511,13 @@
       $("account-id").value = val;
       $("daily-account-id").value = val;
       onAccountChange();
+    });
+    $("scanner-filter-mode").addEventListener("change", function () {
+      renderMarketScanner();
+    });
+    $("scanner-ticker-select").addEventListener("change", function () {
+      state.scannerSelectedTicker = $("scanner-ticker-select").value || null;
+      renderMarketScanner();
     });
     $("btn-signals-refresh").addEventListener("click", function () {
       state.signalsOffset = 0;

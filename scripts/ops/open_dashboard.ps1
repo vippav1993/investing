@@ -12,7 +12,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 if ([string]::IsNullOrWhiteSpace($VpsHost)) {
-    $VpsHost = "153.51.182.250"
+    $VpsHost = "153.51.188.176"
     $ipFile = Join-Path ([Environment]::GetFolderPath("Desktop")) "MOEX_VPS_IP.txt"
     if (Test-Path $ipFile) {
         foreach ($rawLine in Get-Content $ipFile -Encoding UTF8) {
@@ -95,9 +95,14 @@ if (Test-ApiReady $Port) {
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=3",
         "-N",
-        "-L", ("127.0.0.1:" + $Port + ":127.0.0.1:8000"),
-        ($SshUser + "@" + $VpsHost)
+        "-L", ("127.0.0.1:" + $Port + ":127.0.0.1:8000")
     )
+    # Optional local ssh_config (e.g. TCP relay bridge when ISP route to VPS IP drops port 22).
+    $localRelayCfg = Join-Path $env:USERPROFILE ".moex_ssh_relay\ssh_config"
+    if (Test-Path -LiteralPath $localRelayCfg) {
+        $sshArgs += @("-F", $localRelayCfg)
+    }
+    $sshArgs += ($SshUser + "@" + $VpsHost)
     $quotedArgs = foreach ($a in $sshArgs) {
         if ($a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a }
     }

@@ -90,6 +90,49 @@
           <div class="empty-state cards-empty">Показатели решений появятся после подключения токена.</div>
         </div>
 
+        <div class="sub-panel">
+          <div class="subsection-title">Сканер топ-100 акций MOEX по обороту: 20 индикаторов, баллы L/S, ширина рынка и план</div>
+          <div id="scanner-breadth-cards" class="cards-grid" aria-label="Ширина рынка и охват сканера">
+            <div class="empty-state cards-empty">Ширина рынка появится после подключения токена.</div>
+          </div>
+          <div class="chart-toolbar">
+            <label>Показать срез
+              <select id="scanner-filter-mode">
+                <option value="">Все: без вето лонга сверху (сила сетапа)</option>
+                <option value="liquid">Только без вето ликвидности (оборот ≥ 100 млн ₽)</option>
+                <option value="setup_a">Класс A по Long (score ≥ 78 и разрыв ≥ 10)</option>
+                <option value="setup_ab">Класс A или B по Long (score ≥ 65 и разрыв ≥ 8)</option>
+                <option value="rs_up">Сильнее рынка MCFTR за 20 дней (RS20 &gt; 0)</option>
+                <option value="uptrend">Восходящий тренд (выше SMA20 и SMA50)</option>
+                <option value="oversold">Перепроданы (RSI &lt; 35)</option>
+                <option value="vol_spike">Всплеск объёма (RVOL ≥ 1,3×)</option>
+                <option value="squeeze">Сжатие волатильности (TTM squeeze или перцентиль BB &lt; 20)</option>
+                <option value="vetoed">Под вето (ликвидность или дивидендное окно)</option>
+              </select>
+            </label>
+            <label>Бумага для детальной карточки
+              <select id="scanner-ticker-select">
+                <option value="">— Лучшая в текущем срезе —</option>
+              </select>
+            </label>
+          </div>
+          <p id="market-scanner-note" class="scope-note">Сканер рынка загружается после подключения токена.</p>
+          <div class="scanner-map-block">
+            <div class="subsection-title">Карта «Относительная сила к MCFTR за 20 баров (X, п.п.) × Волатильность ATR14% (Y, %)»</div>
+            <p class="scope-note">Правее вертикальной линии — акции, обогнавшие индекс полной доходности MCFTR за 20 сессий; левее — отставшие. Горизонтальный пунктир — медиана ATR%. Нажмите на точку, чтобы открыть полную карточку бумаги ниже.</p>
+            <div id="scanner-rs-atr-map" class="scanner-map-wrap">
+              <p class="empty-state">Карта появится после загрузки данных сканера.</p>
+            </div>
+          </div>
+          <div id="market-scanner-panel"><p class="empty-state">Подключите токен — появится сканер ликвидных акций MOEX.</p></div>
+          <div class="scanner-detail-section">
+            <div class="subsection-title">Детальная карточка бумаги: библиотека 20 индикаторов, баллы Long / Short и условный план</div>
+            <div id="scanner-detail-box">
+              <p class="empty-state">Выберите бумагу в таблице, на карте или в списке — появятся все 20 индикаторов, расшифровка баллов L/S, уровни и план.</p>
+            </div>
+          </div>
+        </div>
+
         <div class="filters-row scenario-filters">
           <label>Подход
             <select id="scenario-filter-author">

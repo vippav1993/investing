@@ -240,10 +240,20 @@ def test_dashboard_static_routes_csp_and_no_secrets_or_unsafe_dom() -> None:
             "btn-weekly-md-download",
             "weekly-report-md",
             "account-select",
+            "market-scanner-panel",
+            "market-scanner-note",
+            "scanner-filter-mode",
+            "scanner-breadth-cards",
+            "scanner-ticker-select",
+            "scanner-rs-atr-map",
+            "scanner-detail-box",
         ):
             assert f'id="{new_id}"' in html
         assert "weekly_report_markdown" in js and "renderLimitEconomics" in js
         assert "renderAccountOptions" in js and "available_accounts" in js
+        assert "renderMarketScanner" in js and "market_scanner" in js and "ta_overview" in js
+        assert "renderScannerDetail" in js and "renderScannerRsAtrMap" in js
+        assert "long_score" in js and "short_score" in js and "role_in_ensemble" in js
 
         for bad_path in ("/dashboard/other.js", "/dashboard/static/main.py"):
             assert client.get(bad_path).status_code == 404

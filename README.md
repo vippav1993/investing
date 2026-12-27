@@ -28,12 +28,16 @@ T-Invest Sandbox со стримами/резервами/сверкой — ADR
 (строгий CSP, `X-API-Key`, токен только в `sessionStorage`, без демо-подмены и торговых кнопок).
 
 Неизменённый штатный `scripts/verify_phase0_dod.py` с живым **PostgreSQL 16.15** (свежий кластер через новый `initdb`), `MOEX_REQUIRE_DB=1` и Hypothesis CI
-(10 000 примеров; финальный прогон 2026-12-26 выполнен на итоговом дереве с терминалом аналитики на 4 вкладках варианта B и методологией Decision Track v2: правила v1/v2, шринкаж/Wilson, экономика лимитного входа, экспертные слои с `data_quality`, недельный Markdown-отчёт и регламент `docs/trading_analyst_playbook_ru.md`) прошёл с **`exit code 0`**: **964 passed, 0 skipped, 0 failed** за **316.35 s** (`320.61 s` весь скрипт DoD), `Signal` и OMS FSM —
-**100%** строк и веток, общее покрытие `percent_covered` **89.75%** (по строкам **92.91%**, по веткам **79.06%**);
-ruff/format (**225 файлов**), `mypy --strict` (**25 модулей**), полный `mypy` (**159 модулей**), **7/7 контрактов import-linter**
-(`Analyzed 136 files, 420 dependencies`), `generate_tinvest_proto.py --check` и `uv lock --check --offline` прошли.
-После остановки временного PostgreSQL (`0` процессов `postgres.exe`) unit-прогон без БД дал **804 passed, 1 skipped, 159 deselected** за **34.29 s**
-(`exit code 0`, `804 + 1 + 159 = 964`). Страница `/dashboard` дополнительно проверена прежними 16 сценариями в headless Chrome (CDP) и браузерной проверкой во
+(10 000 примеров; финальный прогон **2026-12-27** выполнен локально на итоговом дереве со сканером топ-100 акций `EQIN` по обороту основной сессии,
+библиотекой из 20 индикаторов с антидублированием групп, независимыми баллами Long/Short по модели §5.3 с вето и R:R-гейтом, PIT-корректировкой цен
+на дивиденды и сплиты и терминалом аналитики Decision Track v2) прошёл с **`exit code 0`**: **999 passed, 0 skipped, 0 failed** за **318.66 s** (`322.9 s` весь скрипт DoD), `Signal` и OMS FSM —
+**100%** строк и веток, общее покрытие `percent_covered` **90.02%** (по строкам **93.17%**, по веткам **79.74%**);
+ruff/format (**232 файла**), `mypy --strict` (**25 модулей**), полный `mypy` (**162 модуля**), **7/7 контрактов import-linter**
+(`Analyzed 138 files, 422 dependencies`), `generate_tinvest_proto.py --check` и `uv lock --check --offline` прошли.
+После остановки временного PostgreSQL (`0` процессов `postgres.exe`) unit-прогон без БД дал **835 passed, 1 skipped, 163 deselected** за **32.71 s**
+(`exit code 0`, `835 + 1 + 163 = 999`). Этот пакет по явной команде оператора пока проверен **только локально**: на VPS он ещё не перенесён, коммит
+и пуш запланированы отдельно. Страница `/dashboard` дополнительно проверена прежними 16 сценариями в headless Chrome (CDP), встроенным браузером Kimi
+на локальной БД с реальными 100 акциями EQIN (ширина рынка, карта RS×ATR, фильтры, селектор бумаги, карточки плана и все 20 карточек индикаторов, скриншоты) и прежней проверкой во
 встроенном браузере на данных, записанных только `scripts/run_paper_replay.py` и настоящими сервисами сверки и телеметрии
 (цикл здоровья нейтральный → зелёный OK → устаревший, TCA против порога, MCFTR, серверная связь и 1440/390px), а на VPS в
 Yandex Cloud наполнена реальными дневными барами MOEX ISS и живыми replay по этим барам через EMS/WAL/L2/леджер/Outcome Engine (§9 ADR-0012).
@@ -83,7 +87,7 @@ curl -sS http://127.0.0.1:8000/readyz
 - **Вход одним кликом через SSH-туннель к VPS (рекомендуется для VPS):** двойной клик по ярлыку на рабочем столе
   `MOEX Дашборд.cmd` или запуск `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/open_dashboard.ps1`.
   Скрипт берёт `API_TOKEN` прямо из локального `.env` на ПК (он совпадает с серверным), проверяет/поднимает SSH-туннель
-  `127.0.0.1:18080` (через ключ `~/.ssh/yandex_key` к `yc-user@153.51.182.250`), переиспользует уже работающий туннель и
+  `127.0.0.1:18080` (через ключ `~/.ssh/yandex_key` к `yc-user@153.51.188.176`), переиспользует уже работающий туннель и
   открывает браузер с одноразовым параметром **`#key=…` в фрагменте URL**. Фрагмент после `#` браузер **не отправляет на сервер**
   (нет в HTTP-запросе, логах uvicorn и Referer); JS сразу сохраняет токен только в `sessionStorage` вкладки и удаляет `#key=…`
   из адресной строки через `history.replaceState` (адрес становится чистым `http://127.0.0.1:18080/dashboard`). CSP не меняется.
@@ -199,7 +203,10 @@ curl -sS http://127.0.0.1:8000/readyz
     стороны (из решения к сигналам тикера, из сигнала к связанным сделкам с серверным фильтром, из сделки к её сигналу).
   - На VPS плановый скрипт `scripts/ops/daily_report_and_scenarios.sh` (cron `/etc/cron.d/moex-daily-report` в `15:50 UTC` =
     **`18:50 МСК`** — сразу после закрытия основной сессии MOEX в `18:40` и появления дневного бара ISS в `18:45`, системная таймзона
-    сервера UTC) догружает завершённые дневные бары ISS (`scripts/sync_daily_iss_bars.py`), строит отчёт за **сегодняшний** день МСК
+    сервера UTC) в шаге 1 догружает завершённые дневные бары основной сессии ISS (`scripts/sync_daily_iss_bars.py --top-eqin 100 --days-back 420`
+    по умолчанию в обновлённом пакете — топ-100 акций `EQIN` по среднему `VALUE` ОС за 20 сессий плюс явные `MONITOR_TICKERS`, с сохранением `value_rub` в
+    новые бары, а также `MCFTR` и `RUSFAR`), в шаге 1b синхронизирует сплиты ISS и дивиденды T-Invest и PIT-факторы цен (`scripts/sync_corporate_actions.py`,
+    строго `INSERT ... ON CONFLICT DO NOTHING`), строит отчёт за **сегодняшний** день МСК
     в `/opt/reports/daily` (`REPORT_DATE_MODE=today` по умолчанию; для полных закрытых суток `00:00–24:00` задаётся
     `REPORT_DATE_MODE=yesterday`), шлёт краткий plain-text дайджест только в whitelist чаты без `parse_mode` и без кнопок
     (`generate_paper_report.py --send-telegram`, при отправке до полуночи с явной пометкой, что окно суток ещё не закрыто и вечерняя
@@ -239,7 +246,7 @@ uv run python scripts/run_paper_replay.py --account-id ACC-PAPER-L2-1 --source p
 SSH-туннель (PowerShell, окно остаётся открытым на время просмотра):
 
 ```powershell
-ssh.exe -i "$env:USERPROFILE\.ssh\yandex_key" -o IdentitiesOnly=yes -N -L 8000:127.0.0.1:8000 yc-user@153.51.182.250
+ssh.exe -i "$env:USERPROFILE\.ssh\yandex_key" -o IdentitiesOnly=yes -N -L 8000:127.0.0.1:8000 yc-user@153.51.188.176
 ```
 
 Затем открыть в браузере `http://127.0.0.1:8000/dashboard`, ввести `API_TOKEN` (из `/opt/investing/.env` на VPS).
@@ -536,19 +543,21 @@ gitleaks detect --source . --verbose --redact  # после коммитов: п
 **Итоговый неизменённый штатный DoD (`scripts/verify_phase0_dod.py`, без единой правки самого скрипта) — `exit code 0`:**
 - Выполнен на временном native PostgreSQL **16.15** (`synchronous_commit=on`, `MOEX_REQUIRE_DB=1`,
   `HYPOTHESIS_PROFILE=ci` — 10 000 примеров Hypothesis, `--cov=moex_agent --cov-branch`).
-- `ruff check` (чисто), `ruff format --check` (**225 файлов**), `mypy --strict` для `risk`/`oms`/`core` (**25 модулей**),
-  полный `mypy src/moex_agent scripts` (**159 модулей**) — без ошибок; `lint-imports` — **7 kept, 0 broken**
-  (`Analyzed 136 files, 420 dependencies`); `scripts/generate_tinvest_proto.py --check` — стабы совпадают с запиненными `.proto` (exit `0`);
+- `ruff check` (чисто), `ruff format --check` (**232 файла**), `mypy --strict` для `risk`/`oms`/`core` (**25 модулей**),
+  полный `mypy src/moex_agent scripts` (**162 модуля**) — без ошибок; `lint-imports` — **7 kept, 0 broken**
+  (`Analyzed 138 files, 422 dependencies`); `scripts/generate_tinvest_proto.py --check` — стабы совпадают с запиненными `.proto` (exit `0`);
   `uv lock --check --offline` — exit `0` (`Resolved 57 packages`).
-- `pytest` — **964 passed, 0 skipped, 0 failed** за **316.35 s** (1 предупреждение — сторонний
+- `pytest` — **999 passed, 0 skipped, 0 failed** за **318.66 s** (1 предупреждение — сторонний
   `StarletteDeprecationWarning` из `fastapi.testclient` установленной версии Starlette про `httpx`/`httpx2`).
   Гейт `check_module_coverage.py` пройден: `Signal` **48/48 строк и 8/8 веток (100%)**, OMS FSM **43/43 строк и
-  18/18 веток (100%)**. Общее покрытие `coverage.py` (`percent_covered` — строки+ветки) — **89.75%** (по строкам
-  **92.91%** — 14 209/15 294 оператора, по веткам **79.06%** — 3 567/4 512 ветки). `agents/security.py` и
+  18/18 веток (100%)**. Общее покрытие `coverage.py` (`percent_covered` — строки+ветки) — **90.02%** (точное значение `90.01968327816051`,
+  по строкам **93.17%** — 15 943/17 112 оператора, по веткам **79.74%** — 4 180/5 242 ветки). `agents/security.py` и
   `agents/proposal_guard.py` сохранили **100%** строк и веток. Покрытие модулей: ADR-0019
   `order_recovery.py` — **79%** (354/425 строк, 93/140 веток) и `telegram_alerts.py` — **92%** (206/219, 51/60); модули
-  аналитики/оснований Decision Track `analytics/rationale.py` — **85%** (112/127, 51/64), `analytics/scenarios.py` — **93%** (528/559, 166/188),
-  `research/scenario_journal.py` — **85%** (648/721, 157/228); Фаза 2
+  аналитики/оснований Decision Track `analytics/rationale.py` — **85%** (112/127, 51/64), `analytics/scenarios.py` — **94%** (638/667, 213/240),
+  `research/scenario_journal.py` — **85%** (648/721, 157/228); новые модули сканера и корпоративного календаря —
+  `analytics/ta_library.py` — **93%** (1225/1277 строк, 426/502 ветки), `data/corporate_calendar.py` — **88%** (119/130, 43/54),
+  `analytics/service.py` — **90%** (776/834, 218/276); Фаза 2
   `documents_store.py` — **99%**, `gateway.py` — **98%**, `fundamentals.py`/`graph.py`/`postmortem.py`/`quant_research.py`/`rag.py` —
   по **98%**, `llm_gateway.py` — **94%**, `pinned_http.py`/`shadow_receiver.py` — по **93%**, `sandbox_runner.py` — **92%**,
   `pipeline.py` — **89%** (подробный перечень в `KNOWN_LIMITATIONS.md` и ADR-0022).
@@ -592,13 +601,41 @@ gitleaks detect --source . --verbose --redact  # после коммитов: п
     PostgreSQL 16.15 (`port 55432`, `synchronous_commit=on`, `timezone=UTC`), с 3 чистыми пробами (`[0,0,0]`), `creationflags = HIGH_PRIORITY_CLASS`,
     приоритетом `High` у тестового `postmaster` (наследуется всеми новыми SQL-бэкендами) и временным приоритетом `BelowNormal` фоновых
     браузеров на время прогона (не закрывались и гарантированно возвращены в `Normal` в `finally`) и без вызова инструментов во время
-    прогона — **прошёл с первой попытки этого окна: `964 passed, 0 skipped, 0 failed` за `316.35 s` (весь DoD `320.61 s`, `exit code 0`)**. SHA-256 скрипта DoD (`5c667cbb…`) и размер (`2168` байт)
+    прогона — **прошёл с первой попытки этого окна: `964 passed, 0 skipped, 0 failed` за `404.41 s` (весь DoD `413.05 s`, `exit code 0`)**. SHA-256 скрипта DoD (`5c667cbb…`) и размер (`2168` байт)
     до/после совпали; пороги `p99 <= 5 мс` и `>= 40` баров, `risk_limits.yaml`, `quant_gate.yaml`, `core/config.py` и схема БД
     (`0001_phase0_schema`, без новых миграций) не менялись.
+  - **Итоговый прогон дерева сканера топ-100 `EQIN` и библиотеки 20 индикаторов (2026-12-27, локально):** к прежним `964` добавлено ровно **`+35`**
+    новых тестовых функций (`+31` unit: 18 в `tests/analytics/test_ta_library.py`, 8 в `tests/data/test_corporate_calendar.py`, 5 в
+    `tests/scripts/test_eqin_and_ca_sync_helpers.py`, и `+4` интеграционных DB-теста на роли `NOSUPERUSER` в `tests/db/test_market_scanner_ta_db.py`;
+    контрактный API-тест `test_analytics_api.py` расширен новыми DOM ID без изменения числа функций: **`964 + 35 = 999`**). Пакет включает
+    `analytics/ta_library.py` (все 20 индикаторов таблицы оператора с полями `group`, `role_in_ensemble` = `ensemble` для 8 индикаторов сборки и
+    `reference_only` для 12 справочных, независимый скоринг Long/Short 0–100 по §5.3 со штрафами и вето, кластеризацию уровней, планы Long/Short с
+    R:R-гейтом `<1,5` и размером в лотах), `data/corporate_calendar.py` (три даты дивиденда T+1/ДСВД с официальными новогодними переопределениями MOEX
+    и расчётом `k_div` без искажения единиц акций), доработанный `scripts/sync_daily_iss_bars.py` (строгий фильтр `INSTRID='EQIN'`, `--top-eqin`,
+    сохранение `value_rub` в новые бары без `UPDATE` append-only таблицы `bars`, ручная пагинация `start` для ISS без `history.cursor`), новый
+    `scripts/sync_corporate_actions.py` (сплиты из ISS, дивиденды из T-Invest `InstrumentsService` только чтение `Shares`/`GetDividends`, запись только
+    `INSERT ... ON CONFLICT DO NOTHING` под `moex_app`) и блок `market_scanner` внутри прежнего `/context` (по-прежнему ровно 9 аналитических
+    маршрутов) с PIT-безопасным кешем по append-only отпечатку входов. Неизменённый DoD выполнен на свежем `initdb`-кластере PostgreSQL 16.15
+    (`port 55432`, `synchronous_commit=on`, `timezone=UTC` в `postgresql.conf` и `PGOPTIONS`) с `HIGH_PRIORITY_CLASS` оркестратора и `postmaster`,
+    временным `BelowNormal` для 18 процессов `chrome.exe` (возвращены в `Normal`, проверено `GetPriorityClass = 0x20` у всех 18), после 3 чистых проб
+    (`test_short_and_benchmark_guards` и дважды `test_paper_daemon_health_reconcile_and_stop_modes`, все `rc=0`) и без вызова инструментов во время
+    прогона — **прошёл с первой попытки: `999 passed, 0 skipped, 0 failed` за `318.66 s` (весь скрипт DoD `322.9 s`, `exit code 0`)**. SHA-256 скрипта
+    DoD (`5c667cbb9baa42c05a754f3d1c3dba4dfb0764743bccd1e9f6923ac6e64c3af9`) и размер (`2168` байт) совпали; пороги `p99 <= 5 мс` и `>= 40` баров,
+    `risk_limits.yaml`, `quant_gate.yaml`, `core/config.py` и схема БД (`0001_phase0_schema`, новых миграций нет) не менялись.
+    **Живая локальная проверка на реальных данных (без VPS):** в отдельной локальной БД под ролью `NOSUPERUSER` загружены топ-100 акций `EQIN` по среднему
+    `VALUE` за 20 сессий ОС (глубина `420` дней — 34 с на 100 тикеров, по 291 дневному бару, 99 из 100 с историей ≥200 баров для MA200); синхронизация
+    корпоративных действий дала 130 записей `corporate_actions` и 75 факторов `price_adjustments` с 0 ошибок, повторный запуск — **0 новых вставок**.
+    Сверка с методологическим отчётом сошлась точно: Лукойл за 20 сессий **−10,87% RAW → −1,83% TOTAL_RETURN**, Т-Технологии скорректированный ход
+    **−2,01%**, у `FIXR` `already_ex=True` (отсечка ДСВД субботы 26.12 прошла, ложного вето нет), у `OZPH` корректно сработали вето ликвидности и
+    дивидендных окон. Ширина рынка на этом срезе: **28,3%** выше MA200 (28 из 99 бумаг с историей MA200), **57 из 100** проходят гейт оборота ≥100 млн ₽
+    (43 под `LOW_LIQUIDITY`), класс A Long — 1 бумага, классов A/B — 3. Повторный `/context` с кешем сканера отвечал за **0,06 с** против ~3,4 с холодного
+    расчёта. Страница проверена во встроенном браузере Kimi на локальном `uvicorn` с этой БД (скриншоты карточек ширины, карты RS×ATR, таблицы, баллов L/S,
+    план-карточек и сетки 20 индикаторов, проверка фильтра `setup_ab` — ровно 3 строки и выбора `LKOH`). На VPS пакет ещё **не перенесён** и на GitHub
+    **не запушен** — по просьбе оператора перенос и пуш будут выполнены отдельной командой на следующий день.
 - После полной остановки временного кластера PostgreSQL (`pg_ctl stop -m fast` — `rc=0`, проверено **`0` процессов `postgres.exe`**)
   unit-прогон без БД (`pytest -p no:cacheprovider -m "not integration" -q`, `MOEX_REQUIRE_DB=0`, без `HYPOTHESIS_PROFILE`) дал
-  **804 passed, 1 skipped** (ожидаемый skip теста `readyz` на недоступной БД в `tests/api/test_api.py:96`), **159 deselected**
-  (`exit code 0`, **34.29 s**). В сумме `804 + 1 + 159 = 964` — все тесты проекта. Временные каталоги `.tools` и `.verify_tmp` удалены.
+  **835 passed, 1 skipped** (ожидаемый skip теста `readyz` на недоступной БД в `tests/api/test_api.py:96`), **163 deselected**
+  (`exit code 0`, **32.71 s**). В сумме `835 + 1 + 163 = 999` — все тесты проекта. Временные каталоги `.tools` и `.verify_tmp` удалены.
 
 **Что закрыто кодом и проверено в этапах ADR-0013…0022:**
 - **Налоги НК РФ и дивиденды (ADR-0013):** `execution/taxes.py` + `config/tax_rules.yaml` (`verified_at`, `law_ref`,

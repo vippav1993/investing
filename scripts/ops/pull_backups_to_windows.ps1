@@ -6,10 +6,20 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $keyPath = Join-Path $env:USERPROFILE '.ssh\yandex_key'
-$remote = 'yc-user@153.51.182.250'
+$vpsHost = '153.51.188.176'
+$ipFile = Join-Path ([Environment]::GetFolderPath('Desktop')) 'MOEX_VPS_IP.txt'
+if (Test-Path -LiteralPath $ipFile) {
+    foreach ($rawLine in Get-Content -LiteralPath $ipFile -Encoding UTF8) {
+        $ln = $rawLine.Trim()
+        if ($ln.Length -gt 0 -and -not $ln.StartsWith('#')) { $vpsHost = $ln; break }
+    }
+}
+$remote = 'yc-user@' + $vpsHost
 $sshExe = Join-Path $env:WINDIR 'System32\OpenSSH\ssh.exe'
 if (-not (Test-Path -LiteralPath $sshExe)) { $sshExe = 'ssh.exe' }
 $sshArgs = @('-n', '-T', '-i', $keyPath, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2')
+$localRelayCfg = Join-Path $env:USERPROFILE '.moex_ssh_relay\ssh_config'
+if (Test-Path -LiteralPath $localRelayCfg) { $sshArgs += @('-F', $localRelayCfg) }
 
 New-Item -ItemType Directory -Force -Path $LocalDir | Out-Null
 $logFile = Join-Path $LocalDir 'pull_history.log'

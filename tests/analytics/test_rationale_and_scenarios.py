@@ -254,6 +254,33 @@ def test_evaluate_buy_target_and_conservative_rules() -> None:
     ] + [_bar(i) for i in range(3, 7)]
     r = evaluate_decision(d, bars, now=now)
     assert r["status"] == "COMPLETED_TARGET"
+    assert r["ta_overview"]["planned_rr_calc"] is not None
+    assert len(r["ta_overview"]["bullets_ru"]) >= 5
+    r_ta = evaluate_decision(
+        _decision(
+            target_price=Decimal("106"),
+            metrics={
+                "sma20": Decimal("98"),
+                "sma50": Decimal("95"),
+                "rsi14": Decimal("58"),
+                "atr14": Decimal("2.0"),
+                "atr14_bps": Decimal("200"),
+                "volume_ratio_20d": Decimal("1.4"),
+                "change_1d_bps": Decimal("50"),
+                "change_5d_bps": Decimal("250"),
+                "change_20d_bps": Decimal("500"),
+                "mcftr_change_5d_bps": Decimal("100"),
+            },
+        ),
+        bars,
+        now=now,
+    )
+    assert r_ta["ta_overview"]["stop_atr_mult_calc"] == Decimal("1.50")
+    assert r_ta["ta_overview"]["planned_rr_calc"] == Decimal("2.00")
+    assert any("RSI(14)" in b for b in r_ta["ta_overview"]["bullets_ru"])
+    assert any("100.00 ₽" in b for b in r_ta["ta_overview"]["bullets_ru"])
+    assert all("E+" not in b and "E-" not in b for b in r_ta["ta_overview"]["bullets_ru"])
+    assert "E+" not in (r["counterfactual_now_entry_note_ru"] or "")
     assert r["entry_fill_price"] == Decimal("100")
     assert r["exit_price"] == Decimal("104")
     assert r["counts_in_win_rate"] is True and r["is_win"] is True

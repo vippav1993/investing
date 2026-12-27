@@ -350,7 +350,7 @@ def _simulate_immediate_entry(
         base["counterfactual_now_entry_net_bps"] = _q2(net)
         base["counterfactual_now_entry_r"] = _r_from_net_bps(net, entry, cf_stop)
         base["counterfactual_now_entry_note_ru"] = (
-            f"Контрфактический немедленный вход по открытию первого бара окна ({format(entry, '0.01')} ₽) "
+            f"Контрфактический немедленный вход по открытию первого бара окна ({_fmt_md(entry)} ₽) "
             f"завершён ({_STATUS_RU[exit_status].lower()}): нетто {_fmt_md_signed(_q2(net), '0.01', ' б.п.')}, "
             f"R = {_fmt_md_signed(base['counterfactual_now_entry_r'], '0.01', ' R')}."
         )
@@ -362,11 +362,251 @@ def _simulate_immediate_entry(
         )
     else:
         base["counterfactual_now_entry_note_ru"] = (
-            f"Немедленный вход на открытии первого бара ({format(entry, '0.01')} ₽) пока не закрыт: "
+            f"Немедленный вход на открытии первого бара ({_fmt_md(entry)} ₽) пока не закрыт: "
             f"переоценка сейчас {_fmt_md_signed(base['counterfactual_now_entry_mtm_net_bps'], '0.01', ' б.п.')}. "
             "В терминальное сравнение лимит vs рынок попадёт только после окончательного исхода."
         )
     return base
+
+
+def _build_ta_overview(
+    decision: Mapping[str, Any],
+    action: str,
+    ref_price: Decimal,
+    limit_price: Decimal,
+    stop_price: Decimal | None,
+    target_price: Decimal | None,
+) -> dict[str, Any]:
+    raw_m = decision.get("metrics")
+    m: Mapping[str, Any] = raw_m if isinstance(raw_m, Mapping) else {}
+    sma20 = _opt_dec(m.get("sma20"))
+    sma50 = _opt_dec(m.get("sma50"))
+    rsi14 = _opt_dec(m.get("rsi14"))
+    atr14 = _opt_dec(m.get("atr14"))
+    atr_bps = _opt_dec(m.get("atr14_bps"))
+    vr = _opt_dec(m.get("volume_ratio_20d"))
+    chg1_bps = _opt_dec(m.get("change_1d_bps"))
+    chg5_bps = _opt_dec(m.get("change_5d_bps"))
+    chg20_bps = _opt_dec(m.get("change_20d_bps"))
+    mcftr5_bps = _opt_dec(m.get("mcftr_change_5d_bps"))
+
+    planned_rr_calc: Decimal | None = None
+    if stop_price is not None and target_price is not None and limit_price > 0:
+        risk_per_share = abs(limit_price - stop_price)
+        if risk_per_share > 0:
+            planned_rr_calc = (abs(target_price - limit_price) / risk_per_share).quantize(
+                Decimal("0.01")
+            )
+
+    stop_atr_mult_calc: Decimal | None = None
+    if stop_price is not None and atr14 is not None and atr14 > 0:
+        stop_atr_mult_calc = (abs(limit_price - stop_price) / atr14).quantize(Decimal("0.01"))
+
+    offset_pct_calc: Decimal | None = None
+    if ref_price > 0:
+        offset_pct_calc = (abs(limit_price - ref_price) / ref_price * Decimal("100")).quantize(
+            Decimal("0.01")
+        )
+
+    bullets: list[str] = []
+
+    t_parts: list[str] = []
+    if sma20 is not None and sma20 > 0:
+        d20 = ((ref_price / sma20) - Decimal("1")) * Decimal("100")
+        t_parts.append(
+            f"опорная цена {_fmt_md(ref_price)} ₽ против SMA20 {_fmt_md(sma20)} ₽ "
+            f"({_fmt_md_signed(d20, '0.01', '%')})"
+        )
+    if sma50 is not None and sma50 > 0:
+        d50 = ((ref_price / sma50) - Decimal("1")) * Decimal("100")
+        t_parts.append(
+            f"относительно SMA50 {_fmt_md(sma50)} ₽ ({_fmt_md_signed(d50, '0.01', '%')})"
+        )
+    if t_parts:
+        pos_note = ""
+        if sma20 is not None and sma50 is not None:
+            order_txt = (
+                "SMA20 выше SMA50 (бычье выстраивание средних)"
+                if sma20 >= sma50
+                else "SMA20 ниже SMA50 (медвежье выстраивание средних)"
+            )
+            if ref_price > sma20 and (sma20 >= sma50 if sma50 is not None else True):
+                pos_note = " — цена выше краткосрочной средней, поддержка тренда есть"
+            elif ref_price > sma20 and sma20 < sma50:
+                pos_note = " — цена выше SMA20, но под давлением более длинной SMA50 (это пока отскок, а не подтверждённый разворот вверх)"
+            elif ref_price < sma20 and sma50 is not None and sma20 < sma50:
+                pos_note = " — цена ниже обеих средних: преобладает нисходящий тренд"
+            else:
+                pos_note = " — средние вперемешку, режим переходный/флэтовый"
+            t_parts.append(order_txt + pos_note)
+        bullets.append("Тренд и средние: " + "; ".join(t_parts) + ".")
+    else:
+        bullets.append(
+            "Тренд и средние: в сохранённых метриках этой записи нет SMA20/SMA50 — средние задним числом не подставляются."
+        )
+
+    if rsi14 is not None:
+        rsi_zone = (
+            "перекупленность (>70): высокий риск фиксации и возврата к средней"
+            if rsi14 > Decimal("70")
+            else "тёплая зона сильного импульса (60–70), но близко к перегреву"
+            if rsi14 >= Decimal("60")
+            else "нейтральный импульс без перекупленности (40–60)"
+            if rsi14 >= Decimal("40")
+            else "слабая зона (30–40): продавцы сильнее, близко к перепроданности"
+            if rsi14 >= Decimal("30")
+            else "перепроданность (<30): возможен технический отскок, но против тренда он рискован"
+        )
+        bullets.append(f"Импульс по RSI(14): значение {_fmt_md(rsi14, '0.01')} — {rsi_zone}.")
+    else:
+        bullets.append("Импульс по RSI(14): в метриках этой записи RSI не сохранён.")
+
+    if vr is not None:
+        vol_verdict = (
+            "сильный всплеск активности — ход цены подтверждён капиталом"
+            if vr >= Decimal("1.5")
+            else "объём выше средней нормы — движение получает поддержку"
+            if vr >= Decimal("1.15")
+            else "объём в пределах обычной нормы — драйвера всплеска нет"
+            if vr >= Decimal("0.8")
+            else "слабый объём — движение слабо подтверждено ликвидностью, выше риск ложного пробоя"
+        )
+        vol_lots_txt = ""
+        v_last = _opt_dec(m.get("volume_lots_last"))
+        v_avg = _opt_dec(m.get("volume_avg20_lots"))
+        if v_last is not None and v_avg is not None:
+            vol_lots_txt = f" (последняя сессия ~{_fmt_d_compact(v_last)} лотов против средних {_fmt_d_compact(v_avg)} за 20 дней)"
+        chg1_txt = (
+            f", изменение дня {_fmt_md_signed(chg1_bps, '0.1', ' б.п.')}"
+            if chg1_bps is not None
+            else ""
+        )
+        bullets.append(
+            f"Объёмы: отношение к среднему 20 дней {_fmt_md(vr, '0.00')}×{vol_lots_txt}{chg1_txt} — {vol_verdict}."
+        )
+    else:
+        bullets.append("Объёмы: отношение объёма к среднему 20 дней не сохранено в этой записи.")
+
+    if atr_bps is not None or atr14 is not None:
+        atr_pct_txt = (
+            f"{_fmt_md(atr_bps / Decimal('100'), '0.01')}% от цены за день"
+            if atr_bps is not None
+            else "н/д"
+        )
+        atr_abs_txt = f"{_fmt_md(atr14, '0.01')} ₽" if atr14 is not None else "н/д"
+        st_txt = ""
+        if stop_atr_mult_calc is not None:
+            st_txt = f"; защитный стоп вынесен на {_fmt_md(stop_atr_mult_calc)}× дневного ATR"
+            if stop_atr_mult_calc < Decimal("0.8"):
+                st_txt += " (близко к шуму — есть риск выноса случайным колебанием)"
+            elif stop_atr_mult_calc >= Decimal("1.5"):
+                st_txt += " (стоп за пределами обычного дневного шума)"
+        bullets.append(
+            f"Волатильность (шум): ATR(14) = {atr_abs_txt} (~{atr_pct_txt}) — это средний дневной диапазон, "
+            f"который цена проходит просто от рыночного шума{st_txt}."
+        )
+
+    dyn_parts: list[str] = []
+    if chg5_bps is not None:
+        dyn_parts.append(f"за 5 баров {_fmt_md_signed(chg5_bps / Decimal('100'), '0.01', '%')}")
+    if chg20_bps is not None:
+        dyn_parts.append(f"за 20 баров {_fmt_md_signed(chg20_bps / Decimal('100'), '0.01', '%')}")
+    if mcftr5_bps is not None and chg5_bps is not None:
+        rs_pp = (chg5_bps - mcftr5_bps) / Decimal("100")
+        rs_verdict = (
+            "сильнее рынка"
+            if rs_pp > 0
+            else ("слабее рынка" if rs_pp < 0 else "идёт вровень с рынком")
+        )
+        dyn_parts.append(
+            f"индекс MCFTR за 5 баров {_fmt_md_signed(mcftr5_bps / Decimal('100'), '0.01', '%')} → относительная сила "
+            f"{_fmt_md_signed(rs_pp, '0.01', ' п.п.')} ({rs_verdict})"
+        )
+    if dyn_parts:
+        bullets.append("Динамика и сравнение с рынком: " + "; ".join(dyn_parts) + ".")
+    else:
+        bullets.append("Динамика за 5/20 баров в метриках этой записи не сохранена.")
+
+    if action in ("BUY", "SELL"):
+        side_word = "ниже опоры" if action == "BUY" else "выше опоры (на отскок вверх)"
+        lim_txt = (
+            f"лимит входа на {_fmt_md(offset_pct_calc, '0.01')}% {side_word}"
+            if offset_pct_calc is not None
+            else "лимит на уровне опоры"
+        )
+        sd_pct = (
+            (abs(limit_price - stop_price) / limit_price * Decimal("100"))
+            if (stop_price is not None and limit_price > 0)
+            else None
+        )
+        td_pct = (
+            (abs(target_price - limit_price) / limit_price * Decimal("100"))
+            if (target_price is not None and limit_price > 0)
+            else None
+        )
+        rr_txt = "—"
+        if planned_rr_calc is not None:
+            rr_verdict = (
+                "выгодная геометрия (≥2)"
+                if planned_rr_calc >= Decimal("2")
+                else "хорошая геометрия (1,5–2)"
+                if planned_rr_calc >= Decimal("1.5")
+                else "умеренная (1,2–1,5) — цель заметно сближается со стопом"
+                if planned_rr_calc >= Decimal("1.2")
+                else "слабая (<1,2) — потенциал цели слабо перекрывает риск"
+            )
+            rr_txt = f"{_fmt_md(planned_rr_calc)} ({rr_verdict})"
+        sd_txt = f"стоп {_fmt_md(sd_pct)}% от лимита" if sd_pct is not None else "стоп не задан"
+        td_txt = f"цель {_fmt_md(td_pct)}% от лимита" if td_pct is not None else "цель не задана"
+        rt_cost = _opt_dec(decision.get("round_trip_cost_bps")) or DEFAULT_ROUND_TRIP_COST_BPS
+        bullets.append(
+            f"Геометрия плана: {lim_txt}; {sd_txt}, {td_txt}; плановый R:R = {rr_txt}. "
+            f"Модельные издержки на круг ~{_fmt_md(rt_cost, '0.1')} б.п. вычитаются из результата."
+        )
+    else:
+        bullets.append(
+            "Условие воздержания (WATCH): стоп и цель сделки не ставятся — оценивается фактическое движение цены от опоры "
+            "и то, уберегло ли воздержание от снижения или упустило рост (см. плашку «Цена от опоры» по мере закрытия баров)."
+        )
+
+    er10 = _opt_dec(m.get("er_10"))
+    if er10 is not None:
+        er_verdict = (
+            "направленный трендовый ход без сильной пилы (ER ≥ 0,45)"
+            if er10 >= Decimal("0.45")
+            else "ход умеренно направленный"
+            if er10 >= Decimal("0.25")
+            else "шумовая пила / флэт (ER < 0,25) — трендовые входы чаще выбивает"
+        )
+        bullets.append(f"Качество хода (Kaufman ER-10): {_fmt_md(er10, '0.00')} — {er_verdict}.")
+
+    clv = _opt_dec(m.get("close_location_in_bar_pct"))
+    if clv is not None:
+        clv_txt = (
+            "покупатели удержали цену близко к максимуму дня (сильный спрос на закрытии)"
+            if clv >= Decimal("70")
+            else "продавцы прижали закрытие к минимуму дня (давление предложения в конце сессии)"
+            if clv <= Decimal("30")
+            else "закрытие в середине дневного диапазона — баланс сил к концу дня не решён"
+        )
+        bullets.append(
+            f"Характер последней свечи: закрытие на {_fmt_md(clv, '0.1')}% диапазона от минимума к максимуму — {clv_txt}."
+        )
+
+    return {
+        "bullets_ru": bullets,
+        "planned_rr_calc": planned_rr_calc,
+        "stop_atr_mult_calc": stop_atr_mult_calc,
+        "entry_offset_pct_calc": offset_pct_calc,
+        "note_ru": (
+            "Выводы рассчитаны при чтении журнала из зафиксированных при записи уровней и PIT-метрик. Само решение в audit_log "
+            "не переписывается, правила оценки исходов v1/v2 не меняются. Это интерпретация показателей теханализа, а не вероятность исхода."
+        ),
+    }
+
+
+def _fmt_d_compact(value: Decimal) -> str:
+    return f"{int(value.to_integral_value()):,}".replace(",", " ")
 
 
 def evaluate_decision(
@@ -470,6 +710,9 @@ def evaluate_decision(
         "is_win": None,
         "counts_in_win_rate": False,
         "price_move_from_ref_bps": None,
+        "ta_overview": _build_ta_overview(
+            decision, action, ref_price, limit_price, stop_price, target_price
+        ),
         "setup_kind": str(decision.get("setup_kind") or "LEGACY_V1"),
         "limit_ttl_bars": limit_ttl_bars if rules_version >= 2 else None,
         "queue_buffer_bps": queue_buffer_bps if rules_version >= 2 else None,
@@ -565,7 +808,7 @@ def evaluate_decision(
             status = "CANCELLED_INVALIDATED"
             base["outcome_note_ru"] = (
                 f"Лимитная заявка снята ДО входа: дневное закрытие бара прошло за уровень отмены тезиса "
-                f"{format(cancel_price, '0.01') if cancel_price is not None else '—'} ₽ без исполнения лимита. "
+                f"{_fmt_md(cancel_price) if cancel_price is not None else '—'} ₽ без исполнения лимита. "
                 "Сделки не было, убыток не понесён, в win-rate не учитывается. Проверьте, какая цена была "
                 "дальше — это учитывается в справочном сравнении с немедленным входом."
             )

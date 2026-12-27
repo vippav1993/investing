@@ -44,6 +44,14 @@ from moex_agent.analytics.rationale import (
     summarize_trade_basis,
 )
 from moex_agent.analytics.serialization import api_dict, to_utc
+from moex_agent.analytics.ta_library import (
+    BenchmarkContext,
+    DividendWindowInput,
+    analyze_stock_bars,
+    build_benchmark_context,
+    build_breadth_card,
+    compute_market_breadth,
+)
 from moex_agent.analytics.tca import TcaFillInput, TcaPriorBar, TcaSummary, compute_tca
 from moex_agent.analytics.trades import (
     FillRecord,
@@ -59,6 +67,13 @@ from moex_agent.data.benchmarks import (
     RusfarObservation,
     rusfar_cash_yield,
     window_return_bps,
+)
+from moex_agent.data.corporate_calendar import (
+    SessionSettlement,
+    build_session_settlement_map,
+    dividend_three_dates,
+    main_sessions_between,
+    official_moex_holiday_overrides_2026_2027,
 )
 from moex_agent.strategies.features import TotalReturnAdjustment
 
@@ -308,6 +323,679 @@ def _build_available_accounts(
     return out
 
 
+def _sma_last_d(closes: Sequence[Decimal], window: int) -> Decimal | None:
+    if len(closes) < window:
+        return None
+    return sum(closes[-window:], Decimal("0")) / Decimal(window)
+
+
+def _rsi14_wilder_d(closes: Sequence[Decimal]) -> Decimal | None:
+    if len(closes) < 15:
+        return None
+    diffs = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+    avg_gain = sum((max(d, Decimal("0")) for d in diffs[:14]), Decimal("0")) / Decimal("14")
+    avg_loss = sum((max(-d, Decimal("0")) for d in diffs[:14]), Decimal("0")) / Decimal("14")
+    for d in diffs[14:]:
+        gain = max(d, Decimal("0"))
+        loss = max(-d, Decimal("0"))
+        avg_gain = (avg_gain * Decimal("13") + gain) / Decimal("14")
+        avg_loss = (avg_loss * Decimal("13") + loss) / Decimal("14")
+    if avg_loss == 0:
+        return Decimal("100") if avg_gain > 0 else Decimal("50")
+    rs = avg_gain / avg_loss
+    return Decimal("100") - Decimal("100") / (Decimal("1") + rs)
+
+
+def _atr14_pct_d(
+    highs: Sequence[Decimal], lows: Sequence[Decimal], closes: Sequence[Decimal]
+) -> Decimal | None:
+    if len(closes) < 15 or closes[-1] <= 0:
+        return None
+    trs: list[Decimal] = []
+    for i in range(1, len(closes)):
+        trs.append(
+            max(
+                highs[i] - lows[i],
+                abs(highs[i] - closes[i - 1]),
+                abs(lows[i] - closes[i - 1]),
+            )
+        )
+    atr = sum(trs[:14], Decimal("0")) / Decimal("14")
+    for tr in trs[14:]:
+        atr = (atr * Decimal("13") + tr) / Decimal("14")
+    return (atr / closes[-1]) * Decimal("100")
+
+
+def _er10_kaufman_d(closes: Sequence[Decimal]) -> Decimal | None:
+    if len(closes) < 11:
+        return None
+    net = abs(closes[-1] - closes[-11])
+    path = sum(
+        (abs(closes[i] - closes[i - 1]) for i in range(len(closes) - 10, len(closes))),
+        Decimal("0"),
+    )
+    return (net / path) if path > 0 else Decimal("0")
+
+
+def _pct_chg_bps_str(value_pct: Decimal | None) -> str:
+    if value_pct is None:
+        return "н/д"
+    q = value_pct.quantize(Decimal("0.01"))
+    return ("+" if q > 0 else "") + format(q, "f") + "%"
+
+
+def _build_scanner_row(
+    instrument_uid: str,
+    ticker: str,
+    bars: Sequence[Mapping[str, Any]],
+    mcftr_5d_pct: Decimal | None,
+    *,
+    lot_size: int = 1,
+    benchmark: BenchmarkContext | None = None,
+    dividend: DividendWindowInput | None = None,
+    vol_multipliers: Sequence[Decimal] | None = None,
+    price_basis_ru: str = "Ряд цен из дневных баров БД (PIT-фильтр end_ts и available_ts)",
+    n_price_adjustment_events: int = 0,
+) -> dict[str, Any]:
+    closes = [Decimal(str(b["close"])) for b in bars]
+    highs = [Decimal(str(b["high"])) for b in bars]
+    lows = [Decimal(str(b["low"])) for b in bars]
+    vols = [Decimal(int(b["volume_lots"])) for b in bars]
+    price = closes[-1]
+    sma20 = _sma_last_d(closes, 20)
+    sma50 = _sma_last_d(closes, 50)
+    rsi = _rsi14_wilder_d(closes)
+    atr_pct = _atr14_pct_d(highs, lows, closes)
+    er10 = _er10_kaufman_d(closes)
+    chg1_pct = (closes[-1] / closes[-2] - 1) * Decimal("100") if len(closes) >= 2 else None
+    chg5_pct = (closes[-1] / closes[-6] - 1) * Decimal("100") if len(closes) >= 6 else None
+    chg20_pct = (closes[-1] / closes[-21] - 1) * Decimal("100") if len(closes) >= 21 else None
+    vs_sma20_pct = (
+        ((price / sma20) - Decimal("1")) * Decimal("100") if sma20 and sma20 > 0 else None
+    )
+    vs_sma50_pct = (
+        ((price / sma50) - Decimal("1")) * Decimal("100") if sma50 and sma50 > 0 else None
+    )
+    vol_avg20 = sum(vols[-21:-1], Decimal("0")) / Decimal("20") if len(vols) >= 21 else None
+    vr = (vols[-1] / vol_avg20) if (vol_avg20 is not None and vol_avg20 > 0) else None
+    rs_pp = (
+        (chg5_pct - mcftr_5d_pct) if (chg5_pct is not None and mcftr_5d_pct is not None) else None
+    )
+
+    if sma20 is not None and sma50 is not None:
+        if price > sma20 and sma20 >= sma50:
+            trend_label = "Тренд вверх"
+        elif price > sma20 and sma20 < sma50:
+            trend_label = "Отскок над SMA20"
+        elif price < sma20 and sma20 < sma50:
+            trend_label = "Тренд вниз"
+        else:
+            trend_label = "Смешанный тренд"
+    else:
+        trend_label = "Недостаточно истории SMA"
+
+    volume_label = (
+        "н/д"
+        if vr is None
+        else "Всплеск объёма"
+        if vr >= Decimal("1.5")
+        else "Выше нормы"
+        if vr >= Decimal("1.15")
+        else "Норма"
+        if vr >= Decimal("0.8")
+        else "Слабый объём"
+    )
+    rsi_label = (
+        "н/д"
+        if rsi is None
+        else "Перекуплен"
+        if rsi >= Decimal("70")
+        else "Тёплый"
+        if rsi >= Decimal("60")
+        else "Нейтральный"
+        if rsi >= Decimal("40")
+        else "Слабый"
+        if rsi >= Decimal("30")
+        else "Перепродан"
+    )
+    er_label = (
+        "н/д"
+        if er10 is None
+        else "Чистый ход"
+        if er10 >= Decimal("0.45")
+        else "Умеренный"
+        if er10 >= Decimal("0.25")
+        else "Пила/шум"
+    )
+
+    c_trend = Decimal("0")
+    if sma20 is not None and price > 0:
+        c_trend += (
+            Decimal("0.6")
+            if price > sma20
+            else (Decimal("-0.6") if price < sma20 else Decimal("0"))
+        )
+        if sma50 is not None:
+            c_trend += Decimal("0.4") if sma20 >= sma50 else Decimal("-0.4")
+    vol_mult = max(
+        Decimal("0"), min(vr if vr is not None else Decimal("1"), Decimal("3"))
+    ) / Decimal("2")
+    c_vol = Decimal("0")
+    if chg1_pct is not None and chg1_pct != 0:
+        c_vol = (
+            (Decimal("1") if chg1_pct > 0 else Decimal("-1"))
+            * min(vol_mult, Decimal("1.2"))
+            / Decimal("1.2")
+        )
+    c_rs = (
+        max(Decimal("-1"), min(Decimal("1"), rs_pp / Decimal("5")))
+        if rs_pp is not None
+        else Decimal("0")
+    )
+    c_er = Decimal("0")
+    if er10 is not None and chg20_pct is not None:
+        c_er = er10 * (Decimal("1") if chg20_pct >= 0 else Decimal("-1"))
+    score = (
+        Decimal("0.35") * c_trend
+        + Decimal("0.20") * c_vol
+        + Decimal("0.25") * c_rs
+        + Decimal("0.20") * c_er
+    )
+    score = max(Decimal("-1"), min(Decimal("1"), score)).quantize(Decimal("0.001"))
+
+    rsi_txt = "н/д" if rsi is None else format(rsi.quantize(Decimal("0.1")), "f")
+    vr_txt = "н/д" if vr is None else format(vr.quantize(Decimal("0.00")), "f")
+    rs_txt = ""
+    if rs_pp is not None:
+        q_rs = rs_pp.quantize(Decimal("0.01"))
+        rs_txt = " · к MCFTR " + ("+" if q_rs > 0 else "") + format(q_rs, "f") + " п.п."
+    summary_ru = (
+        f"{trend_label} · объём {vr_txt}× ({volume_label.lower()}) · RSI {rsi_txt} ({rsi_label.lower()})"
+        + rs_txt
+    )
+
+    raw_price = _as_decimal(bars[-1].get("raw_close", bars[-1]["close"]))
+    mults = list(vol_multipliers) if vol_multipliers is not None else [Decimal("1")] * len(bars)
+    vols_adj = [
+        Decimal(int(b["volume_lots"])) * (mults[i] if i < len(mults) else Decimal("1"))
+        for i, b in enumerate(bars)
+    ]
+    turnovers_rub: list[Decimal] = []
+    exact_turnover_bars = 0
+    for b in bars:
+        v_dec = _opt_decimal(b.get("value_rub"))
+        if v_dec is not None and v_dec > 0:
+            turnovers_rub.append(v_dec)
+            exact_turnover_bars += 1
+        else:
+            raw_c = _as_decimal(b.get("raw_close", b["close"]))
+            turnovers_rub.append(Decimal(int(b["volume_lots"])) * Decimal(max(1, lot_size)) * raw_c)
+    opens_adj = [Decimal(str(b.get("open", b["close"]))) for b in bars]
+
+    ta_res = analyze_stock_bars(
+        opens=opens_adj,
+        highs=highs,
+        lows=lows,
+        closes=closes,
+        vols_adj=vols_adj,
+        turnovers_rub=turnovers_rub,
+        lot_size=max(1, lot_size),
+        benchmark=benchmark,
+        dividend=dividend,
+    )
+    base_row: dict[str, Any] = {
+        "ticker": ticker,
+        "instrument_uid": instrument_uid,
+        "price": raw_price.quantize(Decimal("0.0001")),
+        "last_session_date": bars[-1]["d"],
+        "change_1d_pct": chg1_pct.quantize(Decimal("0.01")) if chg1_pct is not None else None,
+        "change_5d_pct": chg5_pct.quantize(Decimal("0.01")) if chg5_pct is not None else None,
+        "change_20d_pct": chg20_pct.quantize(Decimal("0.01")) if chg20_pct is not None else None,
+        "rsi14": ta_res["indicators"][6]["metrics"].get(
+            "rsi14", rsi.quantize(Decimal("0.1")) if rsi is not None else None
+        ),
+        "volume_ratio_20d": vr.quantize(Decimal("0.00")) if vr is not None else None,
+        "vs_sma20_pct": vs_sma20_pct.quantize(Decimal("0.01"))
+        if vs_sma20_pct is not None
+        else None,
+        "vs_sma50_pct": vs_sma50_pct.quantize(Decimal("0.01"))
+        if vs_sma50_pct is not None
+        else None,
+        "atr14_pct": ta_res["atr14_pct_calc"]
+        or (atr_pct.quantize(Decimal("0.01")) if atr_pct is not None else None),
+        "er_10": er10.quantize(Decimal("0.00")) if er10 is not None else None,
+        "rs_vs_mcftr_5d_pct": rs_pp.quantize(Decimal("0.01")) if rs_pp is not None else None,
+        "trend_label_ru": trend_label,
+        "volume_label_ru": volume_label,
+        "rsi_label_ru": rsi_label,
+        "er_label_ru": er_label,
+        "ta_score": score,
+        "summary_ru": summary_ru,
+        "price_basis_ru": price_basis_ru,
+        "price_adjustment_events_known": n_price_adjustment_events,
+        "turnover_basis_ru": (
+            f"Денежный оборот: точное поле ISS value_rub на {exact_turnover_bars} из {len(bars)} баров; "
+            "для старых строк без value_rub — оценка volume_lots × lot_size × close"
+        ),
+        "lot_size_ref": max(1, lot_size),
+        "dividend_info_ru": (
+            dividend.info_ru
+            if dividend is not None and dividend.info_ru
+            else "Дата предстоящей отсечки в БД не зафиксирована"
+        ),
+        "dividend_already_ex": dividend.already_ex if dividend is not None else False,
+    }
+    base_row.update(ta_res)
+    base_row["long_veto_flags"] = ta_res["confluence"]["long_veto_flags"]
+    base_row["short_veto_flags"] = ta_res["confluence"]["short_veto_flags"]
+    return base_row
+
+
+def _dividend_window_for_instrument(
+    ca_rows: Sequence[Mapping[str, Any]],
+    sessions_map: Sequence[SessionSettlement],
+    today_msk: date,
+) -> DividendWindowInput:
+    """Pick nearest upcoming dividend for veto windows (or report already-ex status)."""
+    dedup: dict[Any, Mapping[str, Any]] = {}
+    for r in ca_rows:
+        key_c = r.get("record_date") or ("lb", r.get("last_buy_date"), r.get("payment_date"))
+        prev = dedup.get(key_c)
+        rank = (to_utc(r["available_ts"]), int(r["id"]))
+        if prev is None or rank >= (to_utc(prev["available_ts"]), int(prev["id"])):
+            dedup[key_c] = r
+
+    dated: list[tuple[date, Mapping[str, Any]]] = []
+    for r in dedup.values():
+        if str(r.get("status")) == "CANCELLED":
+            continue
+        dtype = str(r.get("dividend_type") or "")
+        if dtype in ("Cancelled", "Daily Accrual", "Return of Capital"):
+            continue
+        reg_d = r.get("record_date")
+        lb_d = r.get("last_buy_date")
+        if not isinstance(reg_d, date) or not isinstance(lb_d, date):
+            continue
+        ex_d_stored = r.get("ex_date")
+        if isinstance(ex_d_stored, date):
+            dated.append((ex_d_stored, r))
+            continue
+        dd = dividend_three_dates(reg_d, sessions_map, last_buy_hint=lb_d)
+        if dd.ex_cal is not None:
+            dated.append((dd.ex_cal, r))
+    dated.sort(key=lambda x: x[0])
+
+    source_ok = (
+        "Календарь дивидендов T-Invest (last_buy_date) + расчёт ex_cal по сессиям MOEX и праздничным "
+        "переопределениям официального календаря; статус утверждения и ДСВД перепроверять перед сделкой."
+    )
+    upcoming = [item for item in dated if item[0] > today_msk]
+    if upcoming:
+        ex_cal, r = upcoming[0]
+        days_ex = (ex_cal - today_msk).days
+        ms_ex = main_sessions_between(sessions_map, today_msk, ex_cal)
+        amt = _opt_decimal(r.get("amount_per_share"))
+        amt_txt = format(amt.quantize(Decimal("0.0001")), "f") if amt is not None else "н/д"
+        lb = r["last_buy_date"]
+        rd = r["record_date"]
+        info = (
+            f"ближайшая предстоящая отсечка: дивиденд ~{amt_txt} ₽/акцию, реестр {rd.isoformat()}, "
+            f"последний день покупки с дивидендом {lb.isoformat() if isinstance(lb, date) else 'н/д'}, "
+            f"первая ex-сессия (ex_cal) {ex_cal.isoformat()} — через {days_ex} календ. дней"
+        )
+        return DividendWindowInput(
+            days_to_ex_cal=days_ex,
+            main_sessions_to_ex=ms_ex,
+            already_ex=False,
+            info_ru=info,
+            source_status_ru=source_ok,
+        )
+
+    passed = [item for item in dated if item[0] <= today_msk]
+    if passed:
+        ex_cal, r = passed[-1]
+        info = (
+            f"ближайшая известная отсечка уже прошла (ex_cal {ex_cal.isoformat()}, реестр {r['record_date'].isoformat()}) — "
+            "по правилу already_ex = True нового дивидендного вето от неё не ставится"
+        )
+        return DividendWindowInput(
+            days_to_ex_cal=None,
+            main_sessions_to_ex=None,
+            already_ex=True,
+            info_ru=info,
+            source_status_ru=source_ok,
+        )
+    return DividendWindowInput(
+        days_to_ex_cal=None,
+        main_sessions_to_ex=None,
+        already_ex=False,
+        info_ru=None,
+        source_status_ru=(
+            "В corporate_actions нет записей о ближайших отсечках этой бумаги (выплат нет в окне либо синхронизация "
+            "дивидендов ещё не запускалась) — вето по дивидендам не ставилось, перед сделкой сверьте календарь эмитента"
+        ),
+    )
+
+
+def _total_return_factors_for_dates(
+    bar_dates: Sequence[date],
+    adjustments: Sequence[TotalReturnAdjustment],
+    as_of_utc: datetime,
+    asof_msk_date: date,
+) -> list[Decimal]:
+    """Suffix-product factors equal to total_return_price_factors for ascending bar_dates."""
+    known = [
+        a
+        for a in adjustments
+        if a.available_ts <= as_of_utc and a.ex_date <= asof_msk_date and a.factor > 0
+    ]
+    known.sort(key=lambda a: a.ex_date)
+    ex_dates = [a.ex_date for a in known]
+    suffix: list[Decimal] = [Decimal("1")] * (len(known) + 1)
+    for i in range(len(known) - 1, -1, -1):
+        suffix[i] = suffix[i + 1] * known[i].factor
+    out: list[Decimal] = []
+    for bd in bar_dates:
+        idx = bisect_right(ex_dates, bd)
+        out.append(suffix[idx] if idx < len(suffix) else Decimal("1"))
+    return out
+
+
+def _query_market_scanner(conn: Connection, as_of: datetime) -> dict[str, Any]:
+    as_of_utc = to_utc(as_of)
+    today_msk = as_of_utc.astimezone(MSK).date()
+
+    m_rows = (
+        conn.execute(
+            text(
+                "SELECT start_ts, end_ts, available_ts, open, high, low, close, volume_lots, source"
+                " FROM bars WHERE instrument_uid IN (SELECT instrument_uid FROM instruments WHERE ticker = 'MCFTR')"
+                " AND timeframe = '1d' AND is_stale = FALSE AND end_ts <= :now AND available_ts <= :now"
+                " ORDER BY start_ts DESC, CASE WHEN source = 'ISS' THEN 0 ELSE 1 END ASC LIMIT 600"
+            ),
+            {"now": as_of_utc},
+        )
+        .mappings()
+        .all()
+    )
+    m_by_st: dict[datetime, Mapping[str, Any]] = {}
+    for r in m_rows:
+        st = to_utc(r["start_ts"])
+        if st not in m_by_st:
+            m_by_st[st] = dict(r)
+    m_st_sorted = sorted(m_by_st)[-330:]
+    m_closes = [_as_decimal(m_by_st[st]["close"]) for st in m_st_sorted]
+    m_highs = [_as_decimal(m_by_st[st]["high"]) for st in m_st_sorted]
+    m_lows = [_as_decimal(m_by_st[st]["low"]) for st in m_st_sorted]
+    bm = build_benchmark_context(m_closes, m_highs, m_lows)
+    mcftr_5d_pct = bm.ret5_pct
+
+    observed_main_dates: set[date] = {st.astimezone(MSK).date() for st in m_st_sorted}
+
+    inst_rows = (
+        conn.execute(
+            text(
+                "SELECT instrument_uid, ticker FROM instruments"
+                " WHERE class_code = 'TQBR' AND ticker <> 'MCFTR' ORDER BY ticker ASC LIMIT 160"
+            )
+        )
+        .mappings()
+        .all()
+    )
+    uids = [str(r["instrument_uid"]) for r in inst_rows]
+
+    lot_by_uid: dict[str, int] = {}
+    adj_by_uid: dict[str, list[TotalReturnAdjustment]] = {u: [] for u in uids}
+    split_factors_by_uid: dict[str, list[tuple[date, Decimal]]] = {u: [] for u in uids}
+    ca_by_uid: dict[str, list[Mapping[str, Any]]] = {u: [] for u in uids}
+
+    if uids:
+        param_rows = (
+            conn.execute(
+                text(
+                    "SELECT instrument_uid, lot_size, valid_from FROM instrument_params_history"
+                    " WHERE instrument_uid IN :uids AND valid_from <= :now"
+                    " ORDER BY instrument_uid ASC, valid_from DESC"
+                ).bindparams(bindparam("uids", expanding=True)),
+                {"uids": uids, "now": as_of_utc},
+            )
+            .mappings()
+            .all()
+        )
+        for pr in param_rows:
+            u = str(pr["instrument_uid"])
+            if u not in lot_by_uid:
+                lot_by_uid[u] = max(1, int(pr["lot_size"]))
+
+        adj_rows = (
+            conn.execute(
+                text(
+                    "SELECT id, instrument_uid, ex_date, action_type, adjustment_factor, available_ts"
+                    " FROM price_adjustments WHERE instrument_uid IN :uids AND available_ts <= :now"
+                    " ORDER BY instrument_uid ASC, ex_date ASC, action_type ASC, available_ts ASC, id ASC"
+                ).bindparams(bindparam("uids", expanding=True)),
+                {"uids": uids, "now": as_of_utc},
+            )
+            .mappings()
+            .all()
+        )
+        adj_latest: dict[tuple[str, date, str], Mapping[str, Any]] = {}
+        for ar in adj_rows:
+            adj_latest[(str(ar["instrument_uid"]), ar["ex_date"], str(ar["action_type"]))] = dict(
+                ar
+            )
+        for (u, ex_d, act_t), adj_rec in sorted(
+            adj_latest.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])
+        ):
+            if u not in adj_by_uid:
+                continue
+            fac = _as_decimal(adj_rec["adjustment_factor"])
+            if fac <= 0:
+                continue
+            adj_by_uid[u].append(
+                TotalReturnAdjustment(
+                    ex_date=ex_d,
+                    factor=fac,
+                    available_ts=to_utc(adj_rec["available_ts"]),
+                )
+            )
+            if act_t == "SPLIT" and fac > 0:
+                split_factors_by_uid[u].append((ex_d, fac))
+
+        min_d = today_msk - timedelta(days=45)
+        ca_rows = (
+            conn.execute(
+                text(
+                    "SELECT id, instrument_uid, action_type, dividend_type, status, record_date,"
+                    " last_buy_date, ex_date, payment_date, amount_per_share, source, available_ts"
+                    " FROM corporate_actions WHERE instrument_uid IN :uids AND action_type = 'DIVIDEND'"
+                    " AND available_ts <= :now AND (last_buy_date >= :min_d OR record_date >= :min_d)"
+                ).bindparams(bindparam("uids", expanding=True)),
+                {"uids": uids, "now": as_of_utc, "min_d": min_d},
+            )
+            .mappings()
+            .all()
+        )
+        for cr in ca_rows:
+            u = str(cr["instrument_uid"])
+            if u in ca_by_uid:
+                ca_by_uid[u].append(dict(cr))
+
+    extra_ns, extra_hds, no_ds = official_moex_holiday_overrides_2026_2027()
+    sessions_map = build_session_settlement_map(
+        main_session_dates=observed_main_dates,
+        weekend_sessions={},
+        non_settle_dates=set(),
+        horizon_after=today_msk,
+        horizon_days=90,
+        extra_non_settle=extra_ns,
+        extra_holiday_ds=extra_hds,
+        no_ds_dates=no_ds,
+    )
+
+    bars_by_uid: dict[str, dict[datetime, Mapping[str, Any]]] = {u: {} for u in uids}
+    if uids:
+        all_b_rows = (
+            conn.execute(
+                text(
+                    "SELECT instrument_uid, start_ts, end_ts, available_ts, open, high, low, close,"
+                    " volume_lots, trade_session_date, source, value_rub FROM ("
+                    " SELECT b.*, ROW_NUMBER() OVER (PARTITION BY b.instrument_uid"
+                    " ORDER BY b.start_ts DESC, CASE WHEN b.source = 'ISS' THEN 0 ELSE 1 END ASC) AS rn"
+                    " FROM bars b WHERE b.instrument_uid IN :uids AND b.timeframe = '1d'"
+                    " AND b.is_stale = FALSE AND b.end_ts <= :now AND b.available_ts <= :now"
+                    " ) b WHERE b.rn <= 480"
+                    " ORDER BY b.instrument_uid ASC, b.start_ts ASC,"
+                    " CASE WHEN b.source = 'ISS' THEN 0 ELSE 1 END ASC"
+                ).bindparams(bindparam("uids", expanding=True)),
+                {"uids": uids, "now": as_of_utc},
+            )
+            .mappings()
+            .all()
+        )
+        for br in all_b_rows:
+            u = str(br["instrument_uid"])
+            if u not in bars_by_uid:
+                continue
+            st = to_utc(br["start_ts"])
+            if st not in bars_by_uid[u]:
+                bars_by_uid[u][st] = dict(br)
+
+    items: list[dict[str, Any]] = []
+    skipped_warmup = 0
+    skipped_data_errors = 0
+    for inst in inst_rows:
+        uid = str(inst["instrument_uid"])
+        ticker = str(inst["ticker"])
+        by_st = bars_by_uid.get(uid, {})
+        st_keys = sorted(by_st)[-320:]
+        raw_bars = [by_st[k] for k in st_keys]
+        if len(raw_bars) < 25:
+            skipped_warmup += 1
+            continue
+
+        lot = lot_by_uid.get(uid, 1)
+        sp_list = split_factors_by_uid.get(uid, [])
+        clean_rows: list[Mapping[str, Any]] = []
+        vol_mults: list[Decimal] = []
+        bar_dates: list[date] = []
+        for rb in raw_bars:
+            st = to_utc(rb["start_ts"])
+            tsd = rb.get("trade_session_date")
+            b_date = tsd if isinstance(tsd, date) else st.astimezone(MSK).date()
+            o_v = _as_decimal(rb["open"])
+            h_v = _as_decimal(rb["high"])
+            l_v = _as_decimal(rb["low"])
+            c_v = _as_decimal(rb["close"])
+            if min(o_v, h_v, l_v, c_v) <= 0 or h_v < max(o_v, c_v, l_v) or l_v > min(o_v, c_v, h_v):
+                continue
+            vm = Decimal("1")
+            for sp_date, sp_fac in sp_list:
+                if sp_date > b_date and sp_fac > 0:
+                    vm *= Decimal("1") / sp_fac
+            clean_rows.append(rb)
+            bar_dates.append(b_date)
+            vol_mults.append(vm)
+
+        if len(clean_rows) < 25:
+            skipped_warmup += 1
+            continue
+
+        try:
+            adjs = adj_by_uid.get(uid, [])
+            factors = _total_return_factors_for_dates(bar_dates, adjs, as_of_utc, today_msk)
+            bars_for_row: list[dict[str, Any]] = []
+            changed_bars = 0
+            for idx, rb in enumerate(clean_rows):
+                fac = factors[idx]
+                if fac != Decimal("1"):
+                    changed_bars += 1
+                raw_c = _as_decimal(rb["close"])
+                bars_for_row.append(
+                    {
+                        "open": _as_decimal(rb["open"]) * fac,
+                        "high": _as_decimal(rb["high"]) * fac,
+                        "low": _as_decimal(rb["low"]) * fac,
+                        "close": _as_decimal(rb["close"]) * fac,
+                        "raw_close": raw_c,
+                        "volume_lots": int(rb["volume_lots"]),
+                        "value_rub": rb.get("value_rub"),
+                        "d": bar_dates[idx].isoformat(),
+                    }
+                )
+            if changed_bars > 0:
+                price_basis_ru = (
+                    "TOTAL_RETURN: применены PIT-поправки из price_adjustments "
+                    f"(изменено {changed_bars} баров окна, {len(adjs)} факторов известны на срез); "
+                    "последняя цена равна фактическому закрытию ОС"
+                )
+            else:
+                price_basis_ru = (
+                    "В price_adjustments нет применимых PIT-факторов за окно — ряд фактически RAW ISS "
+                    "(дивиденды не выдумываются; скорректируются после загрузки факторов корпоративных действий)"
+                )
+            div_win = _dividend_window_for_instrument(
+                ca_by_uid.get(uid, []), sessions_map, today_msk
+            )
+            row = _build_scanner_row(
+                uid,
+                ticker,
+                bars_for_row,
+                mcftr_5d_pct,
+                lot_size=lot,
+                benchmark=bm,
+                dividend=div_win,
+                vol_multipliers=vol_mults,
+                price_basis_ru=price_basis_ru,
+                n_price_adjustment_events=len(adjs),
+            )
+            items.append(row)
+        except (RegistryDataError, ValueError, ArithmeticError):
+            skipped_data_errors += 1
+            continue
+
+    items.sort(
+        key=lambda it: (
+            1 if it.get("long_veto_flags") else 0,
+            -max(int(it.get("long_score") or 0), int(it.get("short_score") or 0)),
+            -int(it.get("long_score") or 0),
+            str(it["ticker"]),
+        )
+    )
+    breadth = compute_market_breadth(items, benchmark=bm)
+    breadth_card = build_breadth_card(breadth)
+    for it in items:
+        if isinstance(it.get("indicators"), list) and it["indicators"]:
+            it["indicators"][-1] = breadth_card
+
+    return {
+        "tracked_count": len(items),
+        "candidates_in_db": len(inst_rows),
+        "skipped_warmup_count": skipped_warmup,
+        "skipped_data_error_count": skipped_data_errors,
+        "target_universe_size": 100,
+        "mcftr_change_5d_pct": mcftr_5d_pct.quantize(Decimal("0.01"))
+        if mcftr_5d_pct is not None
+        else None,
+        "mcftr_change_20d_pct": bm.ret20_pct.quantize(Decimal("0.01"))
+        if bm.ret20_pct is not None
+        else None,
+        "mcftr_last_close": bm.close.quantize(Decimal("0.01")) if bm.close is not None else None,
+        "breadth": breadth,
+        "calibrated": False,
+        "universe_note_ru": (
+            "Охват — топ-100 акций компаний MOEX по денежному обороту основной сессии (INSTRID = EQIN, без фондов "
+            "денежного рынка и БПИФ; плюс индекс полной доходности MCFTR и ставка RUSFAR). "
+            "long_score и short_score — независимые баллы согласия признаков 0–100 по модели §5.3 (не сумма 100 и НЕ вероятность прибыли). "
+            "Порог ликвидности 100 млн ₽/день даёт вето LOW_LIQUIDITY (балл ≤ 45, метка NO_TRADE (вето)) — часть бумаг хвоста топ-100 "
+            "по этому порогу честно отсеивается и показывается внизу списка, а не скрывается. "
+            "Метка A/B не превращается в сделку без R:R ≥ 1,5 и триггера входа. Шорт в нашем контуре запрещён: метка и план SHORT — "
+            "только аналитический эталон снижения, не ордер. Решения в Decision Track принимает Kimi."
+        ),
+        "items": items,
+    }
+
+
 class PostgresAnalyticsService:
     """Read-only analytics queries over a single REPEATABLE READ READ ONLY snapshot."""
 
@@ -348,6 +1036,8 @@ class PostgresAnalyticsService:
             if candidate.exists():
                 resolved_pa = load_paper_acceptance(candidate)
         self.paper_acceptance = resolved_pa
+        self._market_scanner_cache_key: str | None = None
+        self._market_scanner_cache_value: dict[str, Any] | None = None
 
     async def list_signals(
         self,
@@ -1108,6 +1798,38 @@ class PostgresAnalyticsService:
                 .all()
             )
             available_accounts = _build_available_accounts(acc_rows, main_ids)
+            scanner_fp_row = (
+                conn.execute(
+                    text(
+                        "SELECT (SELECT count(*) FROM bars WHERE timeframe = '1d') AS bars_n,"
+                        " (SELECT COALESCE(max(ingested_at), 'epoch'::timestamptz) FROM bars WHERE timeframe = '1d') AS bars_max_ing,"
+                        " (SELECT count(*) FROM price_adjustments) AS pa_n,"
+                        " (SELECT COALESCE(max(id), 0) FROM price_adjustments) AS pa_max_id,"
+                        " (SELECT count(*) FROM corporate_actions) AS ca_n,"
+                        " (SELECT COALESCE(max(id), 0) FROM corporate_actions) AS ca_max_id,"
+                        " (SELECT count(*) FROM instrument_params_history) AS ip_n,"
+                        " (SELECT count(*) FROM instruments) AS inst_n"
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            scanner_fp = (
+                f"{scanner_fp_row['bars_n']}:{scanner_fp_row['bars_max_ing']}:"
+                f"{scanner_fp_row['pa_n']}:{scanner_fp_row['pa_max_id']}:"
+                f"{scanner_fp_row['ca_n']}:{scanner_fp_row['ca_max_id']}:"
+                f"{scanner_fp_row['ip_n']}:{scanner_fp_row['inst_n']}:"
+                f"{to_utc(as_of).astimezone(MSK).date().isoformat()}"
+            )
+            if (
+                self._market_scanner_cache_key == scanner_fp
+                and self._market_scanner_cache_value is not None
+            ):
+                market_scanner = self._market_scanner_cache_value
+            else:
+                market_scanner = _query_market_scanner(conn, as_of)
+                self._market_scanner_cache_key = scanner_fp
+                self._market_scanner_cache_value = market_scanner
 
             rec_row = (
                 conn.execute(
@@ -1193,6 +1915,7 @@ class PostgresAnalyticsService:
                 },
                 "health": health_block,
                 "available_accounts": available_accounts,
+                "market_scanner": market_scanner,
             }
         )
 

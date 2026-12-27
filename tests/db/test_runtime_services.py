@@ -593,6 +593,37 @@ def test_periodic_reconcile_and_health_telemetry_in_context(
     assert "LKOH-1" in built[1]["label_ru"] and "10" in built[1]["label_ru"]
     assert built[2]["last_trade_day_msk"] is not None
 
+    assert "market_scanner" in ctx0
+    ms = ctx0["market_scanner"]
+    assert isinstance(ms["items"], list) and ms["tracked_count"] == len(ms["items"])
+    from moex_agent.analytics.service import _build_scanner_row
+
+    def mk_bars(rising: bool) -> list[dict[str, object]]:
+        out_b: list[dict[str, object]] = []
+        for i in range(60):
+            cl = (
+                Decimal("100") + Decimal("0.5") * Decimal(i)
+                if rising
+                else Decimal("200") - Decimal("0.5") * Decimal(i)
+            )
+            out_b.append(
+                {
+                    "open": cl - Decimal("0.2"),
+                    "high": cl + Decimal("1"),
+                    "low": cl - Decimal("1"),
+                    "close": cl,
+                    "volume_lots": 1000 + i * 15,
+                    "d": "2026-12-25",
+                }
+            )
+        return out_b
+
+    up_row = _build_scanner_row("u1", "AAA", mk_bars(True), Decimal("1"))
+    dn_row = _build_scanner_row("u2", "BBB", mk_bars(False), Decimal("1"))
+    assert up_row["trend_label_ru"] == "Тренд вверх" and up_row["ta_score"] > 0
+    assert dn_row["trend_label_ru"] == "Тренд вниз" and dn_row["ta_score"] < 0
+    assert up_row["summary_ru"] and up_row["change_5d_pct"] is not None
+
     # Clean reconcile + fresh bar + fresh healthy telemetry -> health.status == OK and healthy_confirmed True.
     now = datetime.now(UTC)
     with app_engine.begin() as conn:

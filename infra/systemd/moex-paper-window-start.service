@@ -1,0 +1,10 @@
+[Unit]
+Description=Start moex-paper-window sandbox paper daemon on MOEX main-session trading days only
+Documentation=file:/opt/investing/docs/trading_analyst_playbook_ru.md
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/investing/scripts/ops/start_paper_window_if_exchange_day.sh
+TimeoutStartSec=90

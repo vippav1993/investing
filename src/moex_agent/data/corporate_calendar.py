@@ -202,6 +202,16 @@ def official_moex_holiday_overrides_2026_2027() -> tuple[set[date], dict[date, d
     return extra_non_settle, extra_holiday_ds, no_ds_dates
 
 
+def is_moex_main_trading_day(day: date) -> bool:
+    """True for weekdays with MOEX main session (Mon-Fri excluding official no-main-session holiday weekdays).
+
+    Derived directly from official_moex_holiday_overrides_2026_2027() so there is a single source of truth.
+    """
+    extra_non_settle, _extra_ds, _no_ds = official_moex_holiday_overrides_2026_2027()
+    non_main_weekdays = {d for d in extra_non_settle if d.weekday() < 5}
+    return day.weekday() < 5 and day not in non_main_weekdays
+
+
 def compute_dividend_k_factor(
     *,
     c_prev_raw: Decimal,

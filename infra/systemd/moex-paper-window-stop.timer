@@ -1,0 +1,10 @@
+[Unit]
+Description=Gracefully stop moex-paper-window on MOEX working days at 19:10 MSK (after close and clearing)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 16:10:00 UTC
+Persistent=false
+Unit=moex-paper-window-stop.service
+
+[Install]
+WantedBy=timers.target

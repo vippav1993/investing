@@ -1,0 +1,10 @@
+[Unit]
+Description=Start moex-paper-window on MOEX working days at 09:45 MSK (guard script filters exchange holidays)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 06:45:00 UTC
+Persistent=true
+Unit=moex-paper-window-start.service
+
+[Install]
+WantedBy=timers.target

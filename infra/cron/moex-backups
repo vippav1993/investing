@@ -1,0 +1,6 @@
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Daily verified backups right after MOEX main session close and daily report (19:25 MSK), before VM power off at 20:00 MSK.
+# Cron on VPS runs in UTC: 16:35 UTC = 19:35 MSK, 16:40 UTC = 19:40 MSK (each takes ~5-15 seconds on current DB size).
+35 16 * * * root /opt/investing/scripts/ops/pg_logical_backup_verify.sh >> /var/log/moex-logical-backup.log 2>&1
+40 16 * * * root /opt/investing/scripts/ops/pg_basebackup_and_rotate.sh >> /var/log/moex-basebackup.log 2>&1

@@ -1,0 +1,9 @@
+[Unit]
+Description=Graceful stop (SIGINT) of moex-paper-window on MOEX trading days after main session close
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/investing/scripts/ops/stop_paper_window_if_exchange_day.sh
+TimeoutStartSec=60

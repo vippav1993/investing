@@ -83,6 +83,22 @@ jobs:
       - name: Import-linter contracts
         run: uv run lint-imports pyproject.toml
 
+      - name: Install PostgreSQL 16 client tools (real binaries, not pg_wrapper)
+        run: |
+          set -euo pipefail
+          if [ ! -x /usr/lib/postgresql/16/bin/pg_dump ]; then
+            if ! apt-cache policy postgresql-client-16 | grep -q 'Candidate: [0-9]'; then
+              sudo apt-get update -qq
+            fi
+            sudo apt-get install -y --no-install-recommends postgresql-client-16 || {
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends postgresql-common
+              sudo apt-get install -y --no-install-recommends postgresql-client-16
+            }
+          fi
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          /usr/lib/postgresql/16/bin/pg_dump --version
+
       - name: Alembic upgrade head on empty database
         env:
           DATABASE_URL: postgresql+psycopg://${{ env.POSTGRES_USER }}:${{ env.POSTGRES_PASSWORD }}@127.0.0.1:5432/${{ env.POSTGRES_DB }}

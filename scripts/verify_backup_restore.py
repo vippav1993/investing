@@ -88,6 +88,14 @@ def _mask(text_value: str, password: str) -> str:
     return text_value.replace(password, "***") if password else text_value
 
 
+def _is_script_shim(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(2) == b"#!"
+    except OSError:
+        return False
+
+
 def _find_binary(name: str, pg_bin_dir: Path | None) -> Path:
     candidates: list[Path] = []
     if pg_bin_dir is not None:
@@ -97,9 +105,18 @@ def _find_binary(name: str, pg_bin_dir: Path | None) -> Path:
             return c.resolve()
     found = shutil.which(name)
     if found:
-        p = Path(found).resolve()
-        if p.is_file():
-            return p
+        first = Path(found).resolve()
+        if first.is_file() and not _is_script_shim(first):
+            return first
+        # Debian/Ubuntu /usr/bin/pg_dump can be a perl pg_wrapper shim with no matching client
+        # package installed. Prefer a real binary elsewhere in PATH before using a shim.
+        for d in os.get_exec_path():
+            for fname in (f"{name}.exe", name):
+                cand = Path(d) / fname
+                if cand.is_file() and not _is_script_shim(cand):
+                    return cand.resolve()
+        if first.is_file():
+            return first
     raise BackupVerifyError(
         "PG_BINARY_NOT_FOUND",
         f"{name} not found in PG_BIN_DIR ({pg_bin_dir}) or PATH; pass --pg-bin-dir",
@@ -203,21 +220,26 @@ def run_backup_restore_verification(
         if pg_bin_dir is not None
         else (Path(os.environ["PG_BIN_DIR"]) if os.environ.get("PG_BIN_DIR") else None)
     )
+    server_bin_dir: Path | None = None
     try:
-        pg_dump_bin = str(_find_binary("pg_dump", pg_bin))
-        pg_restore_bin = str(_find_binary("pg_restore", pg_bin))
+        with psycopg.connect(
+            _to_psycopg_dsn(admin_database_url), autocommit=True, connect_timeout=8
+        ) as bin_conn:
+            brow = bin_conn.execute(
+                "SELECT setting FROM pg_config WHERE name = 'BINDIR'"
+            ).fetchone()
+        if brow is not None:
+            server_bin_dir = Path(str(brow[0]))
+    except Exception:
+        server_bin_dir = None
+
+    preferred = pg_bin if pg_bin is not None else server_bin_dir
+    try:
+        pg_dump_bin = str(_find_binary("pg_dump", preferred))
+        pg_restore_bin = str(_find_binary("pg_restore", preferred))
     except BackupVerifyError:
-        with (
-            psycopg.connect(
-                _to_psycopg_dsn(admin_database_url), autocommit=True, connect_timeout=8
-            ) as bin_conn,
-            bin_conn.cursor() as cur,
-        ):
-            cur.execute("SELECT setting FROM pg_config WHERE name = 'BINDIR'")
-            brow = cur.fetchone()
-        if brow is None:
+        if server_bin_dir is None or server_bin_dir == preferred:
             raise
-        server_bin_dir = Path(str(brow[0]))
         pg_dump_bin = str(_find_binary("pg_dump", server_bin_dir))
         pg_restore_bin = str(_find_binary("pg_restore", server_bin_dir))
 

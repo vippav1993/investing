@@ -113,10 +113,10 @@ def read_vps_ip() -> str:
 
 
 def _git_bash_path(path: Path) -> str:
-    s = str(path.resolve()).replace("\\", "/")
-    if len(s) >= 3 and s[1] == ":":
-        return f"/{s[0].lower()}/{s[3:]}"
-    return s
+    raw = str(path).replace("\\", "/")
+    if len(raw) >= 3 and raw[1] == ":" and raw[2] == "/":
+        return f"/{raw[0].lower()}/{raw[3:]}"
+    return path.resolve().as_posix()
 
 
 def check_vps_ready(vps_ip: str, max_wait_seconds: int, logger: logging.Logger) -> tuple[bool, str]:

@@ -24,7 +24,7 @@ Verified against pinned `third_party/investapi/proto/orders.proto` (commit 3eaf2
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -199,9 +199,11 @@ class PostgresOrderStreamIngestor:
         ledger_store: PostgresLedgerStore,
         settlement_date_for: Callable[[datetime], date],
         clock: ClockPort | None = None,
+        canonical_id_for: Mapping[str, str] | None = None,
     ) -> None:
         self.engine = engine
         self.wal_store = wal_store
+        self._canon_id = dict(canonical_id_for) if canonical_id_for is not None else {}
         self.ledger_store = ledger_store
         self.settlement_date_for = settlement_date_for
         self.clock = clock if clock is not None else SystemClock()
@@ -248,7 +250,9 @@ class PostgresOrderStreamIngestor:
             order_id=str(st.order_id),
             order_request_id=str(st.order_request_id or ""),
             account_id=str(st.account_id),
-            instrument_uid=str(st.instrument_uid or ""),
+            instrument_uid=self._canon_id.get(
+                str(st.instrument_uid or ""), str(st.instrument_uid or "")
+            ),
             ticker=str(st.ticker or ""),
             class_code=str(st.class_code or ""),
             direction=direction,
@@ -303,7 +307,9 @@ class PostgresOrderStreamIngestor:
             order_id=str(ot.order_id),
             order_request_id="",
             account_id=str(ot.account_id),
-            instrument_uid=str(ot.instrument_uid or ""),
+            instrument_uid=self._canon_id.get(
+                str(ot.instrument_uid or ""), str(ot.instrument_uid or "")
+            ),
             ticker="",
             class_code="",
             direction=side,

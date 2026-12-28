@@ -56,15 +56,15 @@ class BaselineParams(BaseModel):
 class PositionContext(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    qty_lots: int = Field(ge=0)
+    qty_lots: int = Field(default=0)
     opened_at: UtcDatetime | None = None
     stop_price: Decimal | None = Field(default=None, gt=0)
     bars_held: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def check_position(self) -> Self:
-        if self.qty_lots > 0 and self.opened_at is None:
-            raise ValueError("opened_at is required for an open position")
+        if self.qty_lots != 0 and self.opened_at is None:
+            raise ValueError("opened_at is required for a non-zero position")
         if self.qty_lots == 0 and self.opened_at is not None:
             raise ValueError("opened_at must be absent when position is flat")
         return self

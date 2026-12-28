@@ -49,6 +49,7 @@ def test_analytics_routes_are_get_only_and_require_token() -> None:
         "/internal/v1/analytics/portfolio",
         "/internal/v1/analytics/daily-report",
         "/internal/v1/analytics/scenarios",
+        "/internal/v1/analytics/strategy-trio",
     }
     for route in routes.values():
         assert route.methods == {"GET"}
@@ -74,6 +75,7 @@ def test_analytics_routes_are_get_only_and_require_token() -> None:
             "/internal/v1/analytics/portfolio?account_id=ACC1",
             "/internal/v1/analytics/daily-report?account_id=ACC1",
             "/internal/v1/analytics/scenarios",
+            "/internal/v1/analytics/strategy-trio",
         ]
         for url in urls:
             assert client.get(url).status_code == 401

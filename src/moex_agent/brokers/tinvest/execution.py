@@ -62,6 +62,7 @@ class _TInvestExecution(ExecutionPort):
         clock: ClockPort | None = None,
         post_timeout_s: float = 1.5,
         cancel_timeout_s: float = 1.5,
+        broker_id_for: Callable[[str], str] | None = None,
         service: str,
         post_method: str,
         cancel_method: str,
@@ -73,6 +74,7 @@ class _TInvestExecution(ExecutionPort):
         self.clock = clock if clock is not None else SystemClock()
         self.post_timeout_s = post_timeout_s
         self.cancel_timeout_s = cancel_timeout_s
+        self.broker_id_for = broker_id_for
         self.service = service
         self.post_method = post_method
         self.cancel_method = cancel_method
@@ -101,7 +103,11 @@ class _TInvestExecution(ExecutionPort):
             account_id=intent.account_id,
             order_type=cast(Any, _order_type_number(intent.order_type)),
             order_id=str(intent.idempotency_key),
-            instrument_id=intent.instrument_uid,
+            instrument_id=(
+                self.broker_id_for(intent.instrument_uid)
+                if self.broker_id_for is not None
+                else intent.instrument_uid
+            ),
             time_in_force=_TIF_MAP[intent.time_in_force],
             price_type=_PRICE_TYPE_MAP[intent.price_kind],
             confirm_margin_trade=intent.confirm_margin_trade,
@@ -275,6 +281,7 @@ class TInvestSandboxExecutionAdapter(_TInvestExecution):
         clock: ClockPort | None = None,
         post_timeout_s: float = 1.5,
         cancel_timeout_s: float = 1.5,
+        broker_id_for: Callable[[str], str] | None = None,
     ) -> None:
         super().__init__(
             transport,
@@ -284,6 +291,7 @@ class TInvestSandboxExecutionAdapter(_TInvestExecution):
             clock=clock,
             post_timeout_s=post_timeout_s,
             cancel_timeout_s=cancel_timeout_s,
+            broker_id_for=broker_id_for,
             service=SANDBOX_SERVICE,
             post_method="PostSandboxOrder",
             cancel_method="CancelSandboxOrder",
@@ -301,6 +309,7 @@ class TInvestLiveExecutionAdapter(_TInvestExecution):
         clock: ClockPort | None = None,
         post_timeout_s: float = 1.5,
         cancel_timeout_s: float = 1.5,
+        broker_id_for: Callable[[str], str] | None = None,
     ) -> None:
         super().__init__(
             transport,
@@ -310,6 +319,7 @@ class TInvestLiveExecutionAdapter(_TInvestExecution):
             clock=clock,
             post_timeout_s=post_timeout_s,
             cancel_timeout_s=cancel_timeout_s,
+            broker_id_for=broker_id_for,
             service=ORDERS_SERVICE,
             post_method="PostOrder",
             cancel_method="CancelOrder",

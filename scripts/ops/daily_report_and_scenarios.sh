@@ -16,6 +16,17 @@ set -uo pipefail
 PROJECT_DIR="${PROJECT_DIR:-/opt/investing}"
 REPORTS_DIR="${REPORTS_DIR:-/opt/reports/daily}"
 WEEKLY_REPORTS_DIR="${WEEKLY_REPORTS_DIR:-/opt/reports/weekly}"
+TRIO_CFG_HOST="$PROJECT_DIR/config/sandbox_three_accounts.json"
+TRIO_REPORT_ENABLED=0
+if [ -f "$TRIO_CFG_HOST" ]; then
+  TRIO_REPORT_ENABLED=1
+  if [ -z "${PAPER_REPORT_ACCOUNT_IDS:-}" ]; then
+    AUTO_TRIO_IDS="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(" ".join(str(b["account_id"]) for b in d.get("bindings", [])))' "$TRIO_CFG_HOST" 2>/dev/null || true)"
+    if [ -n "$AUTO_TRIO_IDS" ]; then
+      PAPER_REPORT_ACCOUNT_IDS="$AUTO_TRIO_IDS"
+    fi
+  fi
+fi
 PAPER_REPORT_ACCOUNT_IDS="${PAPER_REPORT_ACCOUNT_IDS:-50cf639d-5e4a-4fa5-8558-50a57f4f82b5}"
 RUBRIC_TICKERS="${RUBRIC_TICKERS:-SBER,GAZP,LKOH,ROSN,GMKN,MTSS}"
 RUBRIC_LIMIT="${RUBRIC_LIMIT:-3}"
@@ -75,17 +86,39 @@ if ! docker compose run --rm --no-deps -T app python scripts/sync_moex_exchange_
   RC_ALL=1
 fi
 
-echo "=== [$(date -u +%FT%TZ)] step 2/4: daily paper report ($REPORT_DAY Europe/Moscow, mode=$REPORT_DATE_MODE) ==="
+echo "=== [$(date -u +%FT%TZ)] step 2/4: daily paper report ($REPORT_DAY Europe/Moscow, mode=$REPORT_DATE_MODE, TRIO_REPORT_ENABLED=$TRIO_REPORT_ENABLED) ==="
 mkdir -p "$REPORTS_DIR"
 chown 10001:10001 "$REPORTS_DIR" || RC_ALL=1
 chmod 755 "$REPORTS_DIR" || RC_ALL=1
+PER_ACCOUNT_TG=()
+if [ "$TRIO_REPORT_ENABLED" = "1" ]; then
+  # Individual per-account JSON/MD files are saved for audit, Telegram receives ONE consolidated trio digest.
+  PER_ACCOUNT_TG=()
+  echo "Trio mode: per-account Telegram digests suppressed; consolidated trio digest will be sent once."
+else
+  PER_ACCOUNT_TG=("${TG_ARGS[@]}")
+fi
 for AID in $PAPER_REPORT_ACCOUNT_IDS; do
   echo "--- report for account $AID date $REPORT_DAY ---"
-  if ! docker compose run --rm --no-deps -T -v "$REPORTS_DIR:/out" app python scripts/generate_paper_report.py --account-id "$AID" --date "$REPORT_DAY" --timezone Europe/Moscow --out-dir /out "${TG_ARGS[@]}" < /dev/null; then
-    echo "STEP 2 FAILED for account $AID" >&2
-    RC_ALL=1
+  if ! docker compose run --rm --no-deps -T -v "$REPORTS_DIR:/out" app python scripts/generate_paper_report.py --account-id "$AID" --date "$REPORT_DAY" --timezone Europe/Moscow --out-dir /out "${PER_ACCOUNT_TG[@]}" < /dev/null; then
+    echo "STEP 2 individual report failed for account $AID" >&2
+    if [ "$TRIO_REPORT_ENABLED" != "1" ]; then
+      RC_ALL=1
+    fi
   fi
 done
+
+if [ "$TRIO_REPORT_ENABLED" = "1" ]; then
+  echo "=== step 2b/4: consolidated 3-strategy trio report (JSON+MD+Telegram) ==="
+  TRIO_TG_ARGS=()
+  if [ "$SEND_DAILY_TELEGRAM" = "1" ]; then
+    TRIO_TG_ARGS=(--send-telegram)
+  fi
+  if ! docker compose run --rm --no-deps -T -v "$REPORTS_DIR:/out" -v "$TRIO_CFG_HOST:/app/config/sandbox_three_accounts.json:ro" app python scripts/build_strategy_trio_report.py --accounts-config /app/config/sandbox_three_accounts.json --date "$REPORT_DAY" --timezone Europe/Moscow --out-dir /out "${TRIO_TG_ARGS[@]}" < /dev/null; then
+    echo "STEP 2b FAILED (trio consolidated report / Telegram digest)" >&2
+    RC_ALL=1
+  fi
+fi
 
 echo "=== [$(date -u +%FT%TZ)] step 3/4: scenario rubric check (RUN_DETERMINISTIC_RUBRIC=$RUN_DETERMINISTIC_RUBRIC) ==="
 if [ "$RUN_DETERMINISTIC_RUBRIC" = "1" ]; then

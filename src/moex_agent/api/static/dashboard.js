@@ -4833,6 +4833,106 @@
     ensureBarsForSelected();
   }
 
+  async function loadStrategyTrio() {
+    if (!state.token) return false;
+    const host = $("trio-sandbox-content");
+    try {
+      const data = await apiGet("/internal/v1/analytics/strategy-trio", {});
+      setAlert($("trio-sandbox-error"), null);
+      renderStrategyTrio(data);
+      return true;
+    } catch (err) {
+      setAlert($("trio-sandbox-error"), describeApiError(err), errorKind(err));
+      if (host) {
+        clearNode(host);
+        host.appendChild(el("p", "empty-state", "Не удалось загрузить аналитику трёх стратегий (сервер вернул ошибку)."));
+      }
+      return false;
+    }
+  }
+
+  function renderStrategyTrio(data) {
+    const host = $("trio-sandbox-content");
+    if (!host) return;
+    clearNode(host);
+    if (!data || !data.configured || !data.report) {
+      host.appendChild(el("p", "empty-state", (data && data.note_ru) || "Маппинг счетов трёх стратегий ещё не создан."));
+      return;
+    }
+    const rep = data.report;
+    const comb = rep.combined || {};
+    const uni = rep.universe || {};
+    const topCards = el("div", "cards-grid");
+    function mkMetric(label, value, sub, cls) {
+      const mc = el("div", "metric-card" + (cls ? " " + cls : ""));
+      mc.appendChild(el("div", "metric-label", label));
+      mc.appendChild(el("div", "metric-value", value));
+      if (sub) mc.appendChild(el("div", "metric-sub", sub));
+      return mc;
+    }
+    const excl = Array.isArray(uni.excluded_tickers) && uni.excluded_tickers.length ? uni.excluded_tickers.join(", ") : "нет";
+    topCards.appendChild(mkMetric("Эквити суммарно (3 счёта)", fmtRub(comb.equity_rub), "только песочница Т-Инвест", ""));
+    topCards.appendChild(mkMetric("PnL за день (очищен от вводов)", fmtSignedRub(comb.day_pnl_rub), "на дату " + (rep.report_date || ""), pnlTextClass(comb.day_pnl_rub) === "pos-text" ? "card-pos" : pnlTextClass(comb.day_pnl_rub) === "neg-text" ? "card-neg" : ""));
+    topCards.appendChild(mkMetric("Вселенная топ-100 у брокера", String(uni.tickers_included_count || 0) + " из " + (uni.tickers_requested || 100), "шорт доступен: " + (uni.short_allowed_count || 0) + " · исключены: " + excl, ""));
+    host.appendChild(topCards);
+
+    const wrap = el("div", "trio-cards");
+    const strategies = Array.isArray(rep.strategies) ? rep.strategies : [];
+    strategies.forEach(function (s) {
+      const card = el("div", "sub-panel");
+      card.appendChild(el("div", "subsection-title", s.label_ru || s.strategy_id));
+      const cd = s.closed_day || {};
+      const ct = s.closed_total || {};
+      const sd = s.signals_day || {};
+      const ld = s.l2_cards_day || {};
+      const wr = ct.win_rate_pct !== null && ct.win_rate_pct !== undefined ? String(ct.win_rate_pct) + "%" : "н/д";
+      const kv = el("div", "kv-grid");
+      kv.appendChild(kvItem("Эквити / день", fmtRub(s.equity_rub) + " (" + fmtSignedRub(s.day_pnl_rub) + ")"));
+      kv.appendChild(kvItem("PnL с начала учёта", fmtSignedRub(s.total_pnl_rub)));
+      kv.appendChild(kvItem("Циклы день / всего", String(cd.closed_cycles || 0) + " / " + String(ct.closed_cycles || 0) + " (win-rate " + wr + ")"));
+      kv.appendChild(kvItem("PnL закрытых: лонг / шорт", fmtSignedRub(ct.long_closed_net_pnl_rub) + " / " + fmtSignedRub(ct.short_closed_net_pnl_rub)));
+      kv.appendChild(kvItem("Позиции открыты", String(s.open_positions_count || 0) + " (лонг " + String(s.open_long_count || 0) + ", шорт " + String(s.open_short_count || 0) + ") · ордеров в работе " + String(s.open_orders_count || 0)));
+      kv.appendChild(kvItem("Сигналы L/S/выход", String(sd.LONG || 0) + "/" + String(sd.SHORT || 0) + "/" + String(sd.EXIT || 0) + " · риск +" + String(sd.risk_approved || 0) + " / −" + String(sd.risk_rejected || 0)));
+      kv.appendChild(kvItem("Карточки L2 дня", "выдано " + String(ld.issued || 0) + " / нажато " + String(ld.used || 0) + " / истекло " + String(ld.expired || 0)));
+      kv.appendChild(kvItem("Автостопы день / всего", String(s.auto_stops_day || 0) + " / " + String(s.auto_stops_total || 0)));
+      card.appendChild(kv);
+      const rules = Array.isArray(s.top_risk_reject_codes_day) ? s.top_risk_reject_codes_day : [];
+      const rulesTxt = rules.slice(0, 3).map(function (r) { return String(r.code) + "×" + String(r.count); }).join(", ") || "нет";
+      card.appendChild(el("p", "scope-note", "Топ отказов риска: " + rulesTxt + " · комиссии дня " + fmtRub(s.day_commissions_rub)));
+
+      const tbl = el("table", "data-table");
+      const thead = el("thead");
+      const hr = el("tr");
+      ["Тикер", "Сторона", "Лоты", "Марк", "Стоп"].forEach(function (t) { hr.appendChild(el("th", null, t)); });
+      thead.appendChild(hr);
+      tbl.appendChild(thead);
+      const tb = el("tbody");
+      const op = Array.isArray(s.open_positions) ? s.open_positions : [];
+      if (!op.length) {
+        const tr0 = el("tr");
+        const td0 = el("td", null, "Открытых позиций нет");
+        td0.colSpan = 5;
+        tr0.appendChild(td0);
+        tb.appendChild(tr0);
+      } else {
+        op.forEach(function (p) {
+          const tr = el("tr");
+          tr.appendChild(el("td", null, p.ticker || ""));
+          tr.appendChild(el("td", null, p.side_ru || ""));
+          tr.appendChild(el("td", null, String(p.qty_lots)));
+          tr.appendChild(el("td", null, p.mark_price || "н/д"));
+          tr.appendChild(el("td", null, p.stop_price || "н/д"));
+          tb.appendChild(tr);
+        });
+      }
+      tbl.appendChild(tb);
+      card.appendChild(tbl);
+      card.appendChild(el("p", "scope-note", "Счёт песочницы: " + s.account_id));
+      wrap.appendChild(card);
+    });
+    host.appendChild(wrap);
+  }
+
   async function autoRefreshTick() {
     if (!state.autoRefreshEnabled || !state.token || state.autoRefreshInFlight) return;
     if (typeof document.visibilityState === "string" && document.visibilityState === "hidden") return;
@@ -4849,6 +4949,7 @@
         delete state.scenarioBarsCache[curSel.instrument_uid];
       }
       await loadScenarios({ fromAuto: true });
+      await loadStrategyTrio();
       $("last-auto-refresh").textContent = "Обновлено в " + fmtTimeShortMsk(new Date().toISOString()) + " МСК (авто 30 с)";
     } catch (e) {
       // Individual loaders render their own honest error states; timer keeps working.
@@ -5018,6 +5119,7 @@
       await loadTrades();
     }
     await loadScenarios();
+    await loadStrategyTrio();
     if (!$("daily-account-id").value.trim() && accountIdValue()) {
       $("daily-account-id").value = accountIdValue();
     }
@@ -5238,6 +5340,9 @@
       state.tradesOffset = 0;
       renderLinkedChip();
       loadTrades();
+    });
+    $("btn-trio-refresh").addEventListener("click", function () {
+      loadStrategyTrio();
     });
     $("btn-scenarios-refresh").addEventListener("click", function () {
       if (!state.token) {

@@ -8,6 +8,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from moex_agent.core.enums import SessionProfileName
 from moex_agent.risk.limits import (
     HumanAdrApproval,
     LimitsConfigError,
@@ -60,7 +61,10 @@ def test_defaults_match_spec_and_capital_unbound() -> None:
     assert rl.max_order_notional == Decimal("0.05")
     assert rl.max_session_volume_participation == Decimal("0.05")
     assert rl.risk_rate_stress_mult == Decimal("1.5")
-    assert rl.short_enabled is False
+    # ADR-0023 (operator instruction 2026-12-29): shorts enabled for QUANT_RULE sandbox trio only.
+    assert rl.short_enabled is True
+    assert rl.llm.llm_short_allowed is False
+    assert rl.session_profiles[SessionProfileName.MAIN].max_quote_age_ms == 5000
     assert rl.broker_force_close_sufficiency_ratio is None
     assert rl.llm.monthly_budget_rub == Decimal("3000")
     assert rl.llm.max_signals_per_hour == 6
@@ -151,7 +155,9 @@ def test_auto_tightening_allowed_without_human_adr() -> None:
 
     st_old = old.model_dump(mode="python")
     st_old["stress"] = old.stress.model_copy(update={"equity_gap_1": Decimal("-0.15")})
-    assert assert_config_change_permitted(old, RiskLimits.model_validate({**st_old, "version": 2}))
+    assert assert_config_change_permitted(
+        old, RiskLimits.model_validate({**st_old, "version": old.version + 1})
+    )
     assert assert_config_change_permitted(old, bump(old, short_enabled=False))
 
 
@@ -159,7 +165,7 @@ def test_short_enabled_tightening_direction() -> None:
     old_off = load_limits()
     data = old_off.model_dump(mode="python")
     data["short_enabled"] = True
-    data["version"] = 2
+    data["version"] = old_off.version + 1
     old_on = RiskLimits.model_validate(data)
     new_off = bump(old_on, short_enabled=False)
     assert assert_config_change_permitted(old_on, new_off).startswith("system:auto-tightening")
@@ -175,8 +181,9 @@ def test_loosening_rejected_without_human_adr_and_metadata_and_version_rules() -
         assert_config_change_permitted(old, bump(old, max_dd_kill=Decimal("0.12")))
     with pytest.raises(LimitsWeakeningForbiddenError):
         assert_config_change_permitted(old, bump(old, min_free_cash=Decimal("0.15")))
+    off_base = old.model_copy(update={"short_enabled": False})
     with pytest.raises(LimitsWeakeningForbiddenError):
-        assert_config_change_permitted(old, bump(old, short_enabled=True))
+        assert_config_change_permitted(off_base, bump(off_base, short_enabled=True))
     with pytest.raises(LimitsWeakeningForbiddenError):
         assert_config_change_permitted(
             old, bump(old, llm={**old.llm.model_dump(), "monthly_budget_rub": Decimal("5000")})
@@ -185,12 +192,14 @@ def test_loosening_rejected_without_human_adr_and_metadata_and_version_rules() -
     st_data = old.model_dump(mode="python")
     st_data["stress"] = old.stress.model_copy(update={"equity_gap_1": Decimal("-0.05")})
     with pytest.raises(LimitsWeakeningForbiddenError):
-        assert_config_change_permitted(old, RiskLimits.model_validate({**st_data, "version": 2}))
+        assert_config_change_permitted(
+            old, RiskLimits.model_validate({**st_data, "version": old.version + 1})
+        )
 
     # Unclassified parameter (var.ewma_lambda) requires human ADR.
     var_changed = old.model_dump(mode="python")
     var_changed["var"] = old.var.model_copy(update={"ewma_lambda": Decimal("0.96")})
-    new_var = RiskLimits.model_validate({**var_changed, "version": 2})
+    new_var = RiskLimits.model_validate({**var_changed, "version": old.version + 1})
     with pytest.raises(LimitsWeakeningForbiddenError):
         assert_config_change_permitted(old, new_var)
     assert assert_config_change_permitted(old, new_var, human_approval=human_adr()).startswith(

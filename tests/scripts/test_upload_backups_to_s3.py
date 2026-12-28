@@ -46,7 +46,10 @@ class FakeS3Client:
             raise FakeNotFoundError()
         data, meta, _lm = self.objects[key]
         # Yandex Object Storage returns metadata keys capitalized (e.g. "Sha256") on head_object.
-        return {"ContentLength": len(data), "Metadata": {k.capitalize(): v for k, v in meta.items()}}
+        return {
+            "ContentLength": len(data),
+            "Metadata": {k.capitalize(): v for k, v in meta.items()},
+        }
 
     def get_object(self, **kw: Any) -> dict[str, object]:
         data, _meta, _lm = self.objects[kw["Key"]]

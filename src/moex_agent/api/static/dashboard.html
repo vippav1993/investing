@@ -76,6 +76,18 @@
 
   <main class="tabs-main">
     <section id="tab-panel-scenarios" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-scenarios">
+      <section id="trio-sandbox-panel" class="panel" aria-labelledby="trio-sandbox-heading">
+        <div class="panel-header">
+          <div>
+            <div class="panel-kicker">T-Invest Sandbox · топ-100 · 5m · LONG / SHORT</div>
+            <h2 id="trio-sandbox-heading" class="panel-title">Три стратегии песочницы — раздельная аналитика</h2>
+          </div>
+          <button id="btn-trio-refresh" type="button" class="btn">Обновить аналитику стратегий</button>
+        </div>
+        <p class="scope-note">Каждая стратегия торгует только в виртуальной песочнице Т-Инвест на собственном счёте (старт 1 000 000 ₽) по вселенной топ-100 MOEX. Открытие позиции и закрытие по сигналу стратегии — только после нажатия вами кнопки в Telegram L2 (код живёт 60 сек). Защитный стоп позиции закрывает её автоматически через риск-ядро и EMS с уведомлением в Telegram. Боевые деньги не используются.</p>
+        <div id="trio-sandbox-error" class="inline-alert hidden" role="alert"></div>
+        <div id="trio-sandbox-content"><p class="empty-state">Данные появятся после подключения внутреннего токена.</p></div>
+      </section>
       <section id="scenarios-panel" class="panel" aria-labelledby="scenarios-heading">
         <div class="panel-header">
           <div>

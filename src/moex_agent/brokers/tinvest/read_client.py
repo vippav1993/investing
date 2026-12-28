@@ -44,9 +44,11 @@ class _BrokerReader(BrokerPort):
         positions_timeout_s: float = 1.0,
         cash_timeout_s: float = 1.0,
         orders_timeout_s: float = 0.5,
+        canonical_id_for: Mapping[str, str] | None = None,
     ) -> None:
         self.transport = transport
         self.lot_sizes = dict(lot_sizes)
+        self._canon_id = dict(canonical_id_for) if canonical_id_for is not None else {}
         self.positions_method = positions_method
         self.portfolio_method = portfolio_method
         self.orders_method = orders_method
@@ -70,11 +72,11 @@ class _BrokerReader(BrokerPort):
             )
         positions: list[BrokerPositionView] = []
         for row in response.securities:
-            lot_size = self.lot_sizes.get(row.instrument_uid)
+            b_uid = str(row.instrument_uid)
+            uid = self._canon_id.get(b_uid, b_uid)
+            lot_size = self.lot_sizes.get(uid)
             if lot_size is None or lot_size < 1:
-                raise BrokerProtocolError(
-                    "LOT_SIZE_UNKNOWN", f"Missing lot size for {row.instrument_uid}"
-                )
+                raise BrokerProtocolError("LOT_SIZE_UNKNOWN", f"Missing lot size for {b_uid}")
             total_shares = int(row.balance) + int(row.blocked)
             if total_shares % lot_size != 0:
                 raise BrokerProtocolError(
@@ -83,7 +85,7 @@ class _BrokerReader(BrokerPort):
             positions.append(
                 BrokerPositionView(
                     account_id=account_id,
-                    instrument_uid=row.instrument_uid,
+                    instrument_uid=uid,
                     qty_lots=total_shares // lot_size,
                     settled_qty_lots=None,
                     settlement_date_hint=None,
@@ -151,7 +153,9 @@ class _BrokerReader(BrokerPort):
                     exchange_order_id=order.order_id or None,
                     order_request_id=order.order_request_id or None,
                     trade_order_id=None,
-                    instrument_uid=order.instrument_uid,
+                    instrument_uid=self._canon_id.get(
+                        str(order.instrument_uid), str(order.instrument_uid)
+                    ),
                     side=OrderSide.BUY
                     if order.direction == orders_pb2.ORDER_DIRECTION_BUY
                     else OrderSide.SELL,
@@ -172,6 +176,7 @@ class TInvestBrokerClient(_BrokerReader):
         lot_sizes: Mapping[str, int],
         positions_timeout_s: float = 1.0,
         orders_timeout_s: float = 0.5,
+        canonical_id_for: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(
             transport,
@@ -181,6 +186,7 @@ class TInvestBrokerClient(_BrokerReader):
             orders_method="GetOrders",
             positions_timeout_s=positions_timeout_s,
             orders_timeout_s=orders_timeout_s,
+            canonical_id_for=canonical_id_for,
         )
 
 
@@ -192,6 +198,7 @@ class TInvestSandboxBrokerClient(_BrokerReader):
         lot_sizes: Mapping[str, int],
         positions_timeout_s: float = 1.0,
         orders_timeout_s: float = 0.5,
+        canonical_id_for: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(
             transport,
@@ -203,6 +210,7 @@ class TInvestSandboxBrokerClient(_BrokerReader):
             orders_service=SANDBOX_SERVICE,
             positions_timeout_s=positions_timeout_s,
             orders_timeout_s=orders_timeout_s,
+            canonical_id_for=canonical_id_for,
         )
 
 

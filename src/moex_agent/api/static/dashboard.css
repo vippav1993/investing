@@ -1706,3 +1706,14 @@ details.sub-panel summary {
   margin-top: 6px;
   line-height: 1.38;
 }
+
+.trio-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 14px;
+  margin-top: 12px;
+}
+
+.trio-card-actions {
+  margin-bottom: 8px;
+}

@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "initial_cash_rub": "1000000",
+  "bindings": [
+    {
+      "strategy_id": "trio_trend_pullback_5m_v1",
+      "account_id": "6d2cb1e3-aaf5-4b4f-8612-bb50cc6f015d",
+      "sandbox_account_name": "moex-s1-trend-pullback",
+      "label_ru": "Стратегия 1 — Отскок в тренде (5m)"
+    },
+    {
+      "strategy_id": "trio_donchian_rvol_5m_v1",
+      "account_id": "ba5a5902-287f-4882-b0e0-bb91c35717e1",
+      "sandbox_account_name": "moex-s2-donchian-rvol",
+      "label_ru": "Стратегия 2 — Пробой Дончиана с объёмом (5m)"
+    },
+    {
+      "strategy_id": "trio_bb_rsi_reversion_5m_v1",
+      "account_id": "b21fc2e5-21db-4fc1-94b0-eef24f0b36cc",
+      "sandbox_account_name": "moex-s3-bb-rsi-reversion",
+      "label_ru": "Стратегия 3 — Возврат к среднему (5m)"
+    }
+  ]
+}

@@ -33,7 +33,7 @@ from moex_agent.core.determinism import canonical_model_hash, deterministic_uuid
 from moex_agent.core.enums import AutonomyLevel, KillSwitchMode
 from moex_agent.core.messages import BarEvent, QuoteEvent, RiskDecision
 from moex_agent.core.signal import Signal
-from moex_agent.core.time import MSK, VirtualClock, ensure_utc
+from moex_agent.core.time import MSK, ClockPort, VirtualClock, ensure_utc
 from moex_agent.oms.wal import WAL_SYNCHRONOUS_COMMIT_SQL
 from moex_agent.risk.kernel import (
     InstrumentRiskSpec,
@@ -46,6 +46,7 @@ from moex_agent.risk.limits import RiskLimits, compute_limits_sha256
 from moex_agent.runtime.outbox import insert_outbox_event_sql
 from moex_agent.runtime.telemetry import RuntimeHealthSnapshot, latency_percentiles_ms
 from moex_agent.strategies.baseline import BaselineStrategy, PositionContext
+from moex_agent.strategies.protocol import BarStrategy
 
 CHECKPOINT_EVENT_TYPE = "strategy_ingest_checkpoint"
 DECISION_OUTBOX_TOPIC = "risk.decision"
@@ -99,8 +100,9 @@ class StrategyEngineService:
         max_queue_size: int = 256,
         queue_put_timeout_seconds: float = 0.5,
         max_bars_history: int = 600,
-        strategy: BaselineStrategy | None = None,
+        strategy: BarStrategy | None = None,
         before_commit_hook: BeforeCommitHook | None = None,
+        clock: ClockPort | None = None,
     ) -> None:
         if max_queue_size <= 0:
             raise StrategyServiceError("STRATEGY_QUEUE_MUST_BE_BOUNDED")
@@ -134,6 +136,7 @@ class StrategyEngineService:
         self.queue_put_timeout_seconds = queue_put_timeout_seconds
         self.max_bars_history = max_bars_history
         self.strategy = strategy if strategy is not None else BaselineStrategy()
+        self._wall_clock = clock
         self.kernel = RiskKernel(limits)
         self.before_commit_hook = before_commit_hook
 
@@ -162,6 +165,25 @@ class StrategyEngineService:
         if not self._started:
             await asyncio.to_thread(self._restore_sync)
             self._started = True
+
+    def update_quote_cache(self, quote: QuoteEvent) -> None:
+        self._quotes[quote.instrument_uid] = quote
+        mark = quote.bid_price or quote.last_price or quote.ask_price
+        if mark is not None:
+            self._marks[quote.instrument_uid] = mark
+
+    def seed_bars(self, bars_by_uid: Mapping[str, Sequence[BarEvent]]) -> None:
+        for uid, bars in bars_by_uid.items():
+            if uid not in self.instruments:
+                continue
+            merged: dict[datetime, BarEvent] = {b.start_ts: b for b in self._bars.get(uid, [])}
+            for b in bars:
+                if b.instrument_uid == uid:
+                    merged[b.start_ts] = b
+            new_bars = [merged[k] for k in sorted(merged)][-self.max_bars_history :]
+            self._bars[uid] = new_bars
+            if new_bars:
+                self._marks[uid] = new_bars[-1].close
 
     async def ingest(self, event: BarEvent | QuoteEvent) -> None:
         if event.ingest_seq is None:
@@ -205,9 +227,12 @@ class StrategyEngineService:
         p50, p95, p99 = latency_percentiles_ms(self.latency_samples_ms)
         last_quote = next(reversed(self._quotes.values()), None) if self._quotes else None
         if last_quote is not None:
-            quote_age_ms = Decimal(
-                max(0, self.clock.monotonic_ns() - last_quote.mono_ns) // 1_000_000
+            ref_mono = (
+                self._wall_clock.monotonic_ns()
+                if self._wall_clock is not None
+                else self.clock.monotonic_ns()
             )
+            quote_age_ms = Decimal(max(0, ref_mono - last_quote.mono_ns) // 1_000_000)
             orderbook_ok = bool(last_quote.orderbook_consistent)
         else:
             quote_age_ms = Decimal("0")
@@ -242,8 +267,11 @@ class StrategyEngineService:
 
         t0 = time.perf_counter_ns()
         desired_ts = event.available_ts if isinstance(event, BarEvent) else event.recv_ts
-        self._advance_clock(desired_ts, event.mono_ns)
-        now = self.clock.now()
+        if self._wall_clock is not None:
+            now = self._wall_clock.now()
+        else:
+            self._advance_clock(desired_ts, event.mono_ns)
+            now = self.clock.now()
 
         if isinstance(event, BarEvent):
             uid = event.instrument_uid
@@ -259,9 +287,10 @@ class StrategyEngineService:
             merged[event.start_ts] = event
             new_bars = [merged[k] for k in sorted(merged)][-self.max_bars_history :]
             snap = await asyncio.to_thread(self._read_portfolio_snapshot_sync)
-            pos_lots = max(0, snap.positions_lots.get(uid, 0))
-            raw_pos = snap.positions_lots.get(uid, 0)
+            pos_lots = snap.positions_lots.get(uid, 0)
             opened_at = snap.episode_starts.get(uid)
+            if pos_lots != 0 and opened_at is None and new_bars:
+                opened_at = new_bars[0].available_ts
             bars_held = (
                 sum(1 for b in new_bars if opened_at is not None and b.available_ts > opened_at)
                 if opened_at is not None
@@ -270,7 +299,7 @@ class StrategyEngineService:
             marks = dict(self._marks)
             marks[uid] = event.close
             nav_est = self._estimate_nav(snap.cash_total, marks, snap.positions_lots)
-            reconcile_clean = (snap.open_incidents == 0) and raw_pos >= 0
+            reconcile_clean = snap.open_incidents == 0
 
             signal = self.strategy.evaluate(
                 instrument_uid=uid,
@@ -280,9 +309,9 @@ class StrategyEngineService:
                 adjustments=[],
                 position=PositionContext(
                     qty_lots=pos_lots,
-                    opened_at=opened_at if pos_lots > 0 else None,
+                    opened_at=opened_at if pos_lots != 0 else None,
                     stop_price=None,
-                    bars_held=bars_held if pos_lots > 0 else 0,
+                    bars_held=bars_held if pos_lots != 0 else 0,
                 ),
                 now=now,
                 risk_budget_rub=max(Decimal("1"), nav_est) * self.limits.risk_per_trade_max,
@@ -335,14 +364,18 @@ class StrategyEngineService:
     ) -> Decimal:
         gross = Decimal("0")
         for uid, qty in positions.items():
-            if qty > 0 and uid in marks:
+            if qty != 0 and uid in marks and uid in self.instruments:
                 gross += Decimal(qty * self.instruments[uid].lot_size) * marks[uid]
         return cash_total + gross
 
     def _record_nav_state(self, nav_est: Decimal) -> None:
         unit = max(Decimal("0.0001"), nav_est / self.initial_nav_rub)
         self._high_watermark_unit = max(self._high_watermark_unit, unit)
-        local_day = self.clock.now().astimezone(MSK).date()
+        local_day = (
+            (self._wall_clock.now() if self._wall_clock is not None else self.clock.now())
+            .astimezone(MSK)
+            .date()
+        )
         if local_day != self._day:
             self._day = local_day
             self._day_start_unit = unit
@@ -392,7 +425,11 @@ class StrategyEngineService:
             instrument=self.instruments[uid],
             quote=self._quotes.get(uid),
             now=now,
-            monotonic_ns=self.clock.monotonic_ns(),
+            monotonic_ns=(
+                self._wall_clock.monotonic_ns()
+                if self._wall_clock is not None
+                else self.clock.monotonic_ns()
+            ),
             session_volume_lots_available=Decimal("1000000"),
             autonomy=self.autonomy,
         )
@@ -861,11 +898,11 @@ def _episode_starts_from_deltas(rows: Sequence[Any]) -> dict[str, datetime | Non
         net = 0
         opened: datetime | None = None
         for ts, delta in sorted(items, key=lambda x: x[0]):
+            prev = net
             net += delta
-            if net <= 0:
-                net = max(0, net)
+            if net == 0:
                 opened = None
-            elif opened is None:
+            elif prev == 0 or (prev > 0) != (net > 0):
                 opened = ts
-        out[uid] = opened if net > 0 else None
+        out[uid] = opened if net != 0 else None
     return out

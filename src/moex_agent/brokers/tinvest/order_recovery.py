@@ -274,6 +274,7 @@ class TInvestOrderRecovery:
         operations_cursor_method: str = "GetSandboxOperationsByCursor",
         operations_method: str = "GetSandboxOperations",
         operations_lookback_hours: float = 24.0,
+        canonical_id_for: Mapping[str, str] | None = None,
     ) -> None:
         if timeout_s <= 0 or not_found_grace_seconds < 0 or grace_poll_interval_seconds < 0:
             raise ValueError(
@@ -301,6 +302,7 @@ class TInvestOrderRecovery:
         self.operations_cursor_method = operations_cursor_method
         self.operations_method = operations_method
         self.operations_lookback_hours = float(operations_lookback_hours)
+        self._canon_id = dict(canonical_id_for) if canonical_id_for is not None else {}
 
     async def recover_non_terminal(
         self,
@@ -581,7 +583,9 @@ class TInvestOrderRecovery:
         idem_str = str(row["idempotency_key"])
         if st.order_request_id and str(st.order_request_id) != idem_str:
             raise OrderRecoveryError("ORDER_REQUEST_ID_MISMATCH", str(ou))
-        if st.instrument_uid and str(st.instrument_uid) != str(row["instrument_uid"]):
+        if st.instrument_uid and self._canon_id.get(
+            str(st.instrument_uid), str(st.instrument_uid)
+        ) != str(row["instrument_uid"]):
             raise OrderRecoveryError("ORDER_INSTRUMENT_MISMATCH", str(ou))
         if int(st.direction) not in (
             orders_pb2.ORDER_DIRECTION_BUY,

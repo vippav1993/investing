@@ -80,6 +80,7 @@ class CandleInstrumentSpec(BaseModel):
     timeframe: str = Field(default="1m", min_length=1)
     interval: int = Field(gt=0)
     bar_seconds: int = Field(default=60, gt=0)
+    broker_instrument_id: str | None = Field(default=None, min_length=1)
 
 
 def interval_for_timeframe(timeframe: str) -> tuple[int, int]:
@@ -132,7 +133,7 @@ async def fetch_closed_candles_once(
         raise ValueError("from_ts must be < to_ts")
     clk = clock if clock is not None else SystemClock()
     req = marketdata_pb2.GetCandlesRequest(
-        instrument_id=spec.instrument_uid,
+        instrument_id=spec.broker_instrument_id or spec.instrument_uid,
         interval=cast(Any, spec.interval),
     )
     getattr(req, "from").FromDatetime(ensure_utc(from_ts))

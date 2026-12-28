@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import secrets
 from collections.abc import AsyncIterator, Coroutine, Mapping
@@ -34,6 +35,13 @@ from moex_agent.analytics.service import (
     TradeStatusFilter,
     build_scanner_item_payload,
     lightweight_context_payload,
+)
+from moex_agent.analytics.strategy_trio_report import (
+    build_strategy_trio_report,
+    build_trio_telegram_digest_ru,
+    find_trio_accounts_config,
+    load_trio_bindings_from_config,
+    load_universe_summary_from_audit,
 )
 from moex_agent.analytics.trades import RegistryDataError
 from moex_agent.core.config import Settings
@@ -358,6 +366,45 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
     ) -> dict[str, Any]:
         return await _run_analytics(build_scenarios_analytics(analytics_service, limit=limit))
+
+    @app.get("/internal/v1/analytics/strategy-trio", dependencies=[Depends(require_api_token)])
+    async def get_strategy_trio_analytics(
+        report_date: Annotated[date_type | None, Query(alias="date")] = None,
+        timezone_name: Annotated[
+            str, Query(alias="timezone", min_length=1, max_length=64)
+        ] = "Europe/Moscow",
+    ) -> dict[str, Any]:
+        try:
+            tz = ZoneInfo(timezone_name)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail={"code": "invalid_timezone"}) from exc
+        resolved_date = report_date if report_date is not None else datetime.now(tz).date()
+
+        def _sync_build() -> dict[str, Any]:
+            cfg_path = find_trio_accounts_config()
+            if cfg_path is None:
+                return {
+                    "configured": False,
+                    "report_date": resolved_date.isoformat(),
+                    "note_ru": "Маппинг трёх sandbox-счетов (config/sandbox_three_accounts.json) ещё не создан.",
+                }
+            bindings = load_trio_bindings_from_config(cfg_path)
+            with engine.connect() as conn:
+                uni = load_universe_summary_from_audit(conn)
+                rep = build_strategy_trio_report(
+                    conn,
+                    bindings=bindings,
+                    report_date=resolved_date,
+                    timezone_name=timezone_name,
+                    universe_summary=uni,
+                )
+            return {
+                "configured": True,
+                "report": rep,
+                "digest_ru": build_trio_telegram_digest_ru(rep),
+            }
+
+        return await _run_analytics(asyncio.to_thread(_sync_build))
 
     # Static UI shell only: contains no data, tokens or secrets. Every data request from JS
     # calls the X-API-Key protected endpoints above. Fixed filenames -> no path traversal.

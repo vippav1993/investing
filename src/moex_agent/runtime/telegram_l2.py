@@ -29,7 +29,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from moex_agent.core.audit_store import append_audit_sqlalchemy
-from moex_agent.core.enums import AssetType, PositionEffect
+from moex_agent.core.enums import AssetType, OrderSide, PositionEffect
 from moex_agent.core.messages import OrderIntent, RiskDecision
 from moex_agent.core.signal import Direction, Signal, SignalSource
 from moex_agent.core.time import MSK, ensure_utc
@@ -84,6 +84,8 @@ class L2OrderCard(BaseModel):
     qty_lots: int = Field(ge=1)
     limit_price: Decimal = Field(gt=0)
     position_effect: PositionEffect = PositionEffect.OPEN
+    order_side: OrderSide | None = None
+    strategy_id: str | None = Field(default=None, max_length=64)
     class_code: str | None = Field(default=None, max_length=16)
     rationale_ru: str | None = Field(default=None, max_length=1500)
     stop_price: Decimal | None = Field(default=None, gt=0)
@@ -514,7 +516,22 @@ def decode_l2_callback(data: str) -> UUID:
         raise TelegramL2Error("L2_CALLBACK_DATA_INVALID", "nonce hex invalid") from exc
 
 
+_STRATEGY_LABELS_RU_L2: dict[str, str] = {
+    "trio_trend_pullback_5m_v1": "1. Отскок в тренде (5m)",
+    "trio_donchian_rvol_5m_v1": "2. Пробой Дончиана с объёмом (5m)",
+    "trio_bb_rsi_reversion_5m_v1": "3. Возврат к среднему Боллинджер+RSI (5m)",
+}
+
+
 def _l2_operation_labels(card: L2OrderCard) -> tuple[str, str]:
+    if card.order_side is not None:
+        if card.order_side == OrderSide.BUY and card.position_effect == PositionEffect.CLOSE:
+            return "ПОКУПКА", "ПОКУПКА — закрытие короткой позиции (покрытие шорта)"
+        if card.order_side == OrderSide.BUY:
+            return "ПОКУПКА", "ПОКУПКА — открытие длинной позиции (лонг)"
+        if card.position_effect == PositionEffect.CLOSE:
+            return "ПРОДАЖА", "ПРОДАЖА — закрытие длинной позиции"
+        return "ПРОДАЖА", "ПРОДАЖА — открытие короткой позиции (шорт)"
     if card.position_effect == PositionEffect.CLOSE:
         if card.direction == Direction.SHORT:
             return "ПОКУПКА", "ПОКУПКА — закрытие короткой позиции (шорта)"
@@ -565,9 +582,16 @@ def build_l2_card_text(
         f"ЗАЯВКА L2 — {short_op} (одноразовое подтверждение)",
         f"Операция: {detail_op}",
         ticker_line,
-        f"Объём: {card.qty_lots} лот(ов)",
-        f"Лимит цены: {limit_rule} {format(card.limit_price, 'f')} ₽",
     ]
+    if card.strategy_id is not None:
+        strat_label = _STRATEGY_LABELS_RU_L2.get(card.strategy_id, "Количественная стратегия")
+        lines.append(f"Стратегия: {strat_label}")
+    lines.extend(
+        [
+            f"Объём: {card.qty_lots} лот(ов)",
+            f"Лимит цены: {limit_rule} {format(card.limit_price, 'f')} ₽",
+        ]
+    )
     if card.ref_price is not None:
         lines.append(f"Цена опоры сигнала: {format(card.ref_price, 'f')} ₽")
     if card.stop_price is not None:

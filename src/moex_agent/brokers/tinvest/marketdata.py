@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Sequence
+import logging
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 
 from google.protobuf.timestamp_pb2 import Timestamp
@@ -19,6 +20,7 @@ from moex_agent.core.ports import MarketDataPort
 from moex_agent.core.time import ClockPort, SystemClock
 
 MARKETDATA_SERVICE = "tinkoff.public.invest.api.contract.v1.MarketDataService"
+logger = logging.getLogger(__name__)
 
 
 class TInvestMarketData(MarketDataPort):
@@ -32,9 +34,15 @@ class TInvestMarketData(MarketDataPort):
         timeout_s: float = 1.0,
         stream_timeout_s: float = 120.0,
         ping_interval_s: float = 30.0,
+        instrument_meta: Mapping[str, tuple[str, str]] | None = None,
+        broker_uid_for: Mapping[str, str] | None = None,
     ) -> None:
         if ping_interval_s <= 0:
             raise ValueError("ping_interval_s must be positive")
+        self._instrument_meta = dict(instrument_meta) if instrument_meta is not None else {}
+        self._broker_uid_for = dict(broker_uid_for) if broker_uid_for is not None else {}
+        self._canon_by_broker = {b: c for c, b in self._broker_uid_for.items()}
+        self.skipped_quote_frames = 0
         self.ping_interval_s = ping_interval_s
         self.transport = transport
         from typing import cast
@@ -65,7 +73,7 @@ class TInvestMarketData(MarketDataPort):
                     subscription_action=marketdata_pb2.SUBSCRIPTION_ACTION_SUBSCRIBE,
                     instruments=[
                         marketdata_pb2.OrderBookInstrument(
-                            instrument_id=uid,
+                            instrument_id=self._broker_uid_for.get(uid, uid),
                             depth=1,
                             order_book_type=marketdata_pb2.ORDERBOOK_TYPE_EXCHANGE,
                         )
@@ -76,7 +84,12 @@ class TInvestMarketData(MarketDataPort):
             yield marketdata_pb2.MarketDataRequest(
                 subscribe_info_request=marketdata_pb2.SubscribeInfoRequest(
                     subscription_action=marketdata_pb2.SUBSCRIPTION_ACTION_SUBSCRIBE,
-                    instruments=[marketdata_pb2.InfoInstrument(instrument_id=uid) for uid in uids],
+                    instruments=[
+                        marketdata_pb2.InfoInstrument(
+                            instrument_id=self._broker_uid_for.get(uid, uid)
+                        )
+                        for uid in uids
+                    ],
                 )
             )
             while True:
@@ -94,7 +107,9 @@ class TInvestMarketData(MarketDataPort):
             if payload == "trading_status":
                 row = response.trading_status
                 status_name = common_pb2.SecurityTradingStatus.Name(row.trading_status)
-                self._status[row.instrument_uid] = status_name
+                self._status[self._canon_by_broker.get(row.instrument_uid, row.instrument_uid)] = (
+                    status_name
+                )
                 continue
             if payload == "subscribe_order_book_response":
                 for sub in response.subscribe_order_book_response.order_book_subscriptions:
@@ -106,7 +121,16 @@ class TInvestMarketData(MarketDataPort):
             if payload != "orderbook":
                 continue
             book = response.orderbook
-            quote = self._quote_from_orderbook(book)
+            try:
+                quote = self._quote_from_orderbook(book)
+            except (ValueError, BrokerProtocolError) as exc:
+                self.skipped_quote_frames += 1
+                logger.debug(
+                    "skip invalid orderbook frame (%s) uid=%s; stream continues",
+                    type(exc).__name__,
+                    book.instrument_uid,
+                )
+                continue
             self._cache[quote.instrument_uid] = quote
             yield quote
 
@@ -118,14 +142,18 @@ class TInvestMarketData(MarketDataPort):
         book = await self.transport.unary(
             service=MARKETDATA_SERVICE,
             method="GetOrderBook",
-            request=marketdata_pb2.GetOrderBookRequest(instrument_id=instrument_uid, depth=1),
+            request=marketdata_pb2.GetOrderBookRequest(
+                instrument_id=self._broker_uid_for.get(instrument_uid, instrument_uid), depth=1
+            ),
             response_type=marketdata_pb2.GetOrderBookResponse,
             timeout_s=self.timeout_s,
         )
         status = await self.transport.unary(
             service=MARKETDATA_SERVICE,
             method="GetTradingStatus",
-            request=marketdata_pb2.GetTradingStatusRequest(instrument_id=instrument_uid),
+            request=marketdata_pb2.GetTradingStatusRequest(
+                instrument_id=self._broker_uid_for.get(instrument_uid, instrument_uid)
+            ),
             response_type=marketdata_pb2.GetTradingStatusResponse,
             timeout_s=self.timeout_s,
         )
@@ -139,9 +167,9 @@ class TInvestMarketData(MarketDataPort):
             book.orderbook_ts.ToDatetime(tzinfo=UTC) if book.HasField("orderbook_ts") else None
         )
         quote = QuoteEvent(
-            instrument_uid=book.instrument_uid or instrument_uid,
-            ticker=book.ticker,
-            class_code=book.class_code,
+            instrument_uid=instrument_uid,
+            ticker=book.ticker or self._instrument_meta.get(instrument_uid, ("", ""))[0],
+            class_code=book.class_code or self._instrument_meta.get(instrument_uid, ("", ""))[1],
             bid_price=bid if bid and bid > 0 else None,
             ask_price=ask if ask and ask > 0 else None,
             bid_lots=int(book.bids[0].quantity) if book.bids else None,
@@ -173,18 +201,20 @@ class TInvestMarketData(MarketDataPort):
         bid = quotation_to_decimal(book.bids[0].price) if book.bids else None
         ask = quotation_to_decimal(book.asks[0].price) if book.asks else None
         event_ts = book.time.ToDatetime(tzinfo=UTC) if book.HasField("time") else None
+        uid = self._canon_by_broker.get(book.instrument_uid, book.instrument_uid)
+        meta_t, meta_cc = self._instrument_meta.get(uid, ("", ""))
+        ticker = book.ticker or meta_t
+        class_code = book.class_code or meta_cc
         return QuoteEvent(
-            instrument_uid=book.instrument_uid,
-            ticker=book.ticker,
-            class_code=book.class_code,
+            instrument_uid=uid,
+            ticker=ticker,
+            class_code=class_code,
             bid_price=bid if bid and bid > 0 else None,
             ask_price=ask if ask and ask > 0 else None,
             bid_lots=int(book.bids[0].quantity) if book.bids else None,
             ask_lots=int(book.asks[0].quantity) if book.asks else None,
             last_price=None,
-            trading_status=self._status.get(
-                book.instrument_uid, "SECURITY_TRADING_STATUS_UNSPECIFIED"
-            ),
+            trading_status=self._status.get(uid, "SECURITY_TRADING_STATUS_UNSPECIFIED"),
             venue=venue,
             session_profile=self.session_resolver(now),
             orderbook_consistent=bool(book.is_consistent),

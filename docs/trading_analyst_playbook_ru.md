@@ -92,7 +92,7 @@
 
 ## 3. SOP одного цикла «проанализируй рынок и обнови сценарии» (10 шагов)
 
-Работаем с сервером VPS (`yc-user@153.51.182.81`, `/opt/investing`) через SSH с sudo. Публичный IP у VPS динамический
+Работаем с сервером VPS (`prolex8y@<IP>` — логин профиля OS Login; `prolex8y` подключён ключом `~/.ssh/yandex_key` и имеет `sudo -n`, НЕ `yc-user`: при `enable-oslogin=true` агент OS Login очистил `/home/yc-user/.ssh/authorized_keys`; `/opt/investing`) через SSH с sudo. Публичный IP у VPS динамический
 (при остановке/запуске ВМ может измениться — актуальный лежит также в `Desktop\MOEX_VPS_IP.txt`); если домашний провайдер
 режет TCP 22 до подсети `153.51.0.0/16`, подключаться через `C:\Windows\System32\OpenSSH\ssh.exe -F "$USERPROFILE/.moex_ssh_relay/ssh_config"`.
 На сервере timezone

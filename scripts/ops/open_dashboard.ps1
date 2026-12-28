@@ -4,7 +4,7 @@
 param(
     [int]$Port = 18080,
     [string]$VpsHost = "",
-    [string]$SshUser = "yc-user",
+    [string]$SshUser = "prolex8y",
     [string]$SshKey = (Join-Path $env:USERPROFILE ".ssh\yandex_key"),
     [switch]$NoBrowser,
     [switch]$AllowLocalFallback
@@ -161,12 +161,8 @@ if ((Test-ApiReady $Port) -and (Test-TunnelFullPage $Port) -and (Test-ApiToken $
     }
     Start-Sleep -Milliseconds 500
 
-    $errLog = Join-Path $env:TEMP "moex_dashboard_ssh_err.log"
-    $outLog = Join-Path $env:TEMP "moex_dashboard_ssh_out.log"
-    Remove-Item $errLog, $outLog -ErrorAction SilentlyContinue
-
     Write-Step "Starting fresh SSH tunnel 127.0.0.1:$Port -> ${SshUser}@${VpsHost}:8000 ..."
-    $sshArgs = @(
+    $sshBaseArgs = @(
         "-i", $SshKey,
         "-o", "IdentitiesOnly=yes",
         "-o", "BatchMode=yes",
@@ -174,34 +170,37 @@ if ((Test-ApiReady $Port) -and (Test-TunnelFullPage $Port) -and (Test-ApiToken $
         "-o", "ExitOnForwardFailure=yes",
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=3",
-        "-C",
-        "-N",
-        "-L", ("127.0.0.1:" + $Port + ":127.0.0.1:8000")
+        "-C"
     )
-    # Direct route is used only when a real SSH banner arrives; firewalls that spoof TCP SYN-ACK
-    # (banner blackholed) must fall back to relay ssh_config if present.
+    # Direct route is used only when a real SSH banner arrives (guards against DPI TCP spoofing);
+    # explicit preflight + ssh.exe launch without cmd.exe wrapper (no redirect/quoting failures).
     $localRelayCfg = Join-Path $env:USERPROFILE ".moex_ssh_relay\ssh_config"
     if (Test-SshBanner $VpsHost 22 4000) {
         Write-Step "Direct SSH banner from ${VpsHost}:22 confirmed; using direct SSH tunnel without relays."
-        $sshArgs = @("-o", "ConnectTimeout=10") + $sshArgs
+        $probeArgs = @("-o", "ProxyCommand=none", "-o", "ConnectTimeout=10") + $sshBaseArgs
     } elseif (Test-Path -LiteralPath $localRelayCfg) {
         Write-Step "Direct SSH banner not received (ISP/firewall filter); using relay ssh_config."
-        $sshArgs = @("-o", "ConnectTimeout=45") + $sshArgs
-        $sshArgs += @("-F", $localRelayCfg)
+        $probeArgs = @("-o", "ConnectTimeout=45", "-F", $localRelayCfg) + $sshBaseArgs
     } else {
         Write-Step "Direct SSH banner not received and no relay config found; trying direct SSH with short timeout."
-        $sshArgs = @("-o", "ConnectTimeout=10") + $sshArgs
+        $probeArgs = @("-o", "ProxyCommand=none", "-o", "ConnectTimeout=10") + $sshBaseArgs
     }
-    $sshArgs += ($SshUser + "@" + $VpsHost)
-    $quotedArgs = foreach ($a in $sshArgs) {
+    $targetUserHost = $SshUser + "@" + $VpsHost
+    # Synchronous preflight surfaces real ssh stderr (auth/key/network errors) instead of opaque exits.
+    $probeOutput = (& $SshExe @probeArgs $targetUserHost "echo dashboard_ssh_probe_ok" 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or -not $probeOutput.Contains("dashboard_ssh_probe_ok")) {
+        throw ("SSH preflight to " + $targetUserHost + " failed (rc=" + $LASTEXITCODE + "): " + $probeOutput.Trim())
+    }
+
+    $forwardArgs = $probeArgs + @("-N", "-L", ("127.0.0.1:" + $Port + ":127.0.0.1:8000"), $targetUserHost)
+    $quotedArgs = foreach ($a in $forwardArgs) {
         if ($a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a }
     }
-    # Use ShellExecute so the child process never inherits caller stdout/stderr pipe handles.
-    # cmd.exe /c propagates ssh's exit code and writes stderr to $errLog without keeping any pipes open.
-    $cmdArgs = '/c ""' + $SshExe + '" ' + ($quotedArgs -join ' ') + ' 2>"' + $errLog + '""'
+    # Launch ssh.exe directly via ShellExecute (no cmd.exe quoting/redirection wrapper, no inherited pipes).
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = "cmd.exe"
-    $psi.Arguments = $cmdArgs
+    $psi.FileName = $SshExe
+    $psi.Arguments = ($quotedArgs -join ' ')
+    $psi.WorkingDirectory = $env:TEMP
     $psi.UseShellExecute = $true
     $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
     $sshProc = [System.Diagnostics.Process]::Start($psi)
@@ -215,15 +214,14 @@ if ((Test-ApiReady $Port) -and (Test-TunnelFullPage $Port) -and (Test-ApiToken $
         }
         $sshProc.Refresh()
         if ($sshProc.HasExited) {
-            $errTail = ""
-            if (Test-Path $errLog) {
-                $errTail = (Get-Content $errLog -Raw -ErrorAction SilentlyContinue)
-            }
-            throw ("SSH tunnel exited early (code " + $sshProc.ExitCode + "): " + $errTail.Trim())
+            throw ("SSH tunnel process exited early (code " + $sshProc.ExitCode + ") despite preflight success - check port " + $Port + " forward conflict.")
         }
     }
     if (-not $ready) {
-        throw "API did not become ready through SSH tunnel within ~21s on port $Port (see $errLog)."
+        if (-not $sshProc.HasExited) {
+            try { $sshProc.Kill() } catch { }
+        }
+        throw "API did not become ready through SSH tunnel within ~21s on port $Port."
     }
 }
 } catch {

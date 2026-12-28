@@ -51,7 +51,7 @@ if ([string]::IsNullOrWhiteSpace($PublicUrl)) {
     if (Test-Path -LiteralPath $localRelayCfg) {
         $sshArgs += @("-F", $localRelayCfg)
     }
-    $sshArgs += @("yc-user@$vpsHost", "cat /run/moex/cloudflared_url")
+    $sshArgs += @("prolex8y@$vpsHost", "cat /run/moex/cloudflared_url")
     $remoteUrl = $null
     try {
         $remoteUrl = (& $SshExe @sshArgs 2>$null | Select-Object -First 1)

@@ -240,6 +240,75 @@ def test_kimi_runner_skips_non_trading_day_without_calling_kimi(
     assert st["status"] == "SKIPPED_NOT_TRADING_DAY"
 
 
+def test_ssh_prefix_uses_os_login_user_prolex8y_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MOEX_VPS_SSH_USER", raising=False)
+    args_kimi = kimi_runner.ssh_command_prefix("153.51.182.81")
+    assert args_kimi[-1] == "prolex8y@153.51.182.81"
+    assert "IdentitiesOnly=yes" in args_kimi
+    args_power = vps_power._ssh_command_prefix("153.51.182.81")
+    assert args_power[-1] == "prolex8y@153.51.182.81"
+    assert "IdentitiesOnly=yes" in args_power
+    monkeypatch.setenv("MOEX_VPS_SSH_USER", "custom_user")
+    assert kimi_runner.ssh_command_prefix("153.51.182.81")[-1] == "custom_user@153.51.182.81"
+    assert vps_power._ssh_command_prefix("153.51.182.81")[-1] == "custom_user@153.51.182.81"
+    assert "ProxyCommand=none" in kimi_runner.ssh_command_prefix("153.51.182.81")
+    assert "-F" not in kimi_runner.ssh_command_prefix("153.51.182.81")
+    assert "ProxyCommand=none" not in kimi_runner.ssh_command_prefix("153.51.182.81", direct=False)
+    assert "ProxyCommand=none" in vps_power._ssh_command_prefix("153.51.182.81")
+    assert "ProxyCommand=none" not in vps_power._ssh_command_prefix("153.51.182.81", direct=False)
+
+
+def test_notify_telegram_vps_fallback_preserves_first_cyrillic_char_and_keeps_token_off_wire(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import subprocess
+    import urllib.error
+
+    def fail_local_urlopen(*_a: object, **_kw: object) -> object:
+        raise urllib.error.URLError("timed out")
+
+    monkeypatch.setattr(kimi_runner.urllib.request, "urlopen", fail_local_urlopen)
+    token_value = "123456789:SECRET_BOT_TOKEN_XYZ"
+    dotenv = {
+        "TELEGRAM_BOT_TOKEN": token_value,
+        "TELEGRAM_L2_ALLOWED_CHAT_IDS": "745071787",
+    }
+    text = "Проверка первой буквы — кириллица уходит целиком."
+    logger = kimi_runner.logging.getLogger("test_notify_tg_fallback")
+
+    captured: list[dict[str, object]] = []
+    rc_to_return = [0]
+
+    def fake_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[bytes]:
+        raw_in = kw.get("input")
+        assert isinstance(raw_in, bytes)
+        raw_in.decode("ascii")
+        joined = " ".join(cmd)
+        assert token_value not in joined
+        captured.append({"input": raw_in, "cmd_tail": cmd[-1]})
+        return subprocess.CompletedProcess(cmd, rc_to_return[0], b"", b"")
+
+    monkeypatch.setattr(kimi_runner.subprocess, "run", fake_run)
+
+    ok = kimi_runner.notify_telegram(text, dotenv, "153.51.182.81", logger)
+    assert ok is True
+    assert len(captured) == 1
+    raw_in = captured[0]["input"]
+    assert isinstance(raw_in, bytes)
+    payload = json.loads(base64.b64decode(raw_in).decode("utf-8"))
+    assert payload["text"] == text
+    assert payload["text"][0] == "П"
+    assert payload["token"] == token_value
+    cmd_tail = str(captured[0]["cmd_tail"])
+    assert token_value not in cmd_tail
+    assert "sep+" not in cmd_tail
+
+    rc_to_return[0] = 3
+    ok2 = kimi_runner.notify_telegram(text, dotenv, "153.51.182.81", logger)
+    assert ok2 is False
+
+
 def test_shell_single_quote_helper() -> None:
     expected = "'" + "a" + "'" + "\\" + "'" + "'" + "b" + "'"
     assert kimi_runner._shquote_sq("a'b") == expected
@@ -339,7 +408,12 @@ def test_kimi_runner_passes_prompt_text_to_p_flag_not_file_flag(
     assert "{{TIME_BUDGET_MINUTES}}" not in argv[2]
     assert "{{REPO_ROOT}}" not in argv[2]
     assert "{{VPS_IP_FILE_BASH}}" not in argv[2]
-    assert "/c/Users/Prolex/" not in argv[2]
+    raw_tpl = (kimi_runner.ROOT / "config" / "kimi_jobs" / "morning_prompt_ru.md").read_text(
+        encoding="utf-8"
+    )
+    assert "/c/Users/Prolex/" not in raw_tpl
+    expected_ip_bash = kimi_runner._git_bash_path(Path.home() / "Desktop" / "MOEX_VPS_IP.txt")
+    assert f'VPS_IP_FILE="{expected_ip_bash}"' in argv[2]
     assert str(kimi_runner.ROOT) in argv[2]
     assert "KIMI_ANALYST" in argv[2]
 

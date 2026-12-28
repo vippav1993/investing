@@ -27,6 +27,7 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
@@ -147,6 +148,20 @@ async def reconnecting_quotes_stream(
             return
         with suppress(TimeoutError):
             await asyncio.wait_for(stop_event.wait(), timeout=reconnect_delay_s)
+
+
+def install_graceful_stop_signal_handlers(
+    stop_event: asyncio.Event, loop: asyncio.AbstractEventLoop | None = None
+) -> None:
+    """Route SIGINT/SIGTERM into stop_event so PaperDaemon finishes via stop_event and prints summary JSON.
+
+    Without this, KeyboardInterrupt aborts asyncio.run and main() returns 0 in `except KeyboardInterrupt`
+    before printing the summary, while docker stop waits out its full timeout.
+    """
+    target_loop = loop if loop is not None else asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with suppress(NotImplementedError, RuntimeError):
+            target_loop.add_signal_handler(sig, stop_event.set)
 
 
 def _csv_ints(raw: str) -> frozenset[int]:
@@ -505,6 +520,7 @@ async def _run_sandbox_daemon(
             clock=clock,
         )
         src_stop = asyncio.Event()
+        install_graceful_stop_signal_handlers(src_stop)
         bars_stream = candle_poller.stream(src_stop)
         if args.quote_source == "stream":
             md = TInvestMarketData(

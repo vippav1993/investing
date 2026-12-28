@@ -191,3 +191,26 @@ def test_parser_defaults_and_main_rejects_nonpositive_stream_timeouts(
     rc2 = main(["--quote-stream-timeout-seconds", "-1"])
     assert rc2 == 2
     assert "таймауты стрима должны быть > 0" in capsys.readouterr().err
+
+
+def test_install_graceful_stop_signal_handlers_registers_sigint_and_sigterm() -> None:
+    import signal
+
+    from scripts.run_sandbox_contour import install_graceful_stop_signal_handlers
+
+    class FakeLoop:
+        def __init__(self) -> None:
+            self.handlers: dict[int, object] = {}
+
+        def add_signal_handler(self, sig: int, callback: object) -> None:
+            self.handlers[sig] = callback
+
+    fake_loop = FakeLoop()
+    stop_event = asyncio.Event()
+    install_graceful_stop_signal_handlers(stop_event, loop=cast(Any, fake_loop))
+    assert set(fake_loop.handlers.keys()) == {signal.SIGINT, signal.SIGTERM}
+    assert not stop_event.is_set()
+    for cb in fake_loop.handlers.values():
+        assert callable(cb)
+    cast(Any, fake_loop.handlers[signal.SIGINT])()
+    assert stop_event.is_set()

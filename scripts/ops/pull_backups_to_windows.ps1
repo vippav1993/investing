@@ -1,6 +1,7 @@
 param(
     [string]$LocalDir = "$env:USERPROFILE\Backups\moex",
-    [int]$KeepLocal = 60
+    [int]$KeepLocal = 60,
+    [string]$SshUser = 'prolex8y'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,12 +15,24 @@ if (Test-Path -LiteralPath $ipFile) {
         if ($ln.Length -gt 0 -and -not $ln.StartsWith('#')) { $vpsHost = $ln; break }
     }
 }
-$remote = 'yc-user@' + $vpsHost
+if ([string]::IsNullOrWhiteSpace($env:MOEX_VPS_SSH_USER)) {
+    $sshUserEffective = $SshUser
+} else {
+    $sshUserEffective = $env:MOEX_VPS_SSH_USER.Trim()
+}
+$remote = $sshUserEffective + '@' + $vpsHost
 $sshExe = Join-Path $env:WINDIR 'System32\OpenSSH\ssh.exe'
 if (-not (Test-Path -LiteralPath $sshExe)) { $sshExe = 'ssh.exe' }
 $sshArgs = @('-n', '-T', '-i', $keyPath, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2')
 $localRelayCfg = Join-Path $env:USERPROFILE '.moex_ssh_relay\ssh_config'
-if (Test-Path -LiteralPath $localRelayCfg) { $sshArgs += @('-F', $localRelayCfg) }
+# Direct SSH first (public relay proxies drop multi-MB downloads); relay only when direct SSH is unreachable.
+$directProbe = @('-o', 'ProxyCommand=none', '-o', 'ConnectTimeout=6') + $sshArgs
+$null = & $sshExe @directProbe $remote 'echo direct_ok' 2>$null
+if ($LASTEXITCODE -eq 0) {
+    $sshArgs = @('-o', 'ProxyCommand=none') + $sshArgs
+} elseif (Test-Path -LiteralPath $localRelayCfg) {
+    $sshArgs += @('-F', $localRelayCfg)
+}
 
 New-Item -ItemType Directory -Force -Path $LocalDir | Out-Null
 $logFile = Join-Path $LocalDir 'pull_history.log'

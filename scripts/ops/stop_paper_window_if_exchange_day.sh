@@ -21,5 +21,5 @@ if [ "$IS_RUNNING" != "true" ]; then
   exit 0
 fi
 
-sudo -n docker stop --signal=INT --time=30 moex-paper-window < /dev/null
+sudo -n docker stop --signal=INT --timeout=30 moex-paper-window < /dev/null
 echo "[$(date -u +%FT%TZ)] мягкая остановка выполнена: $(sudo -n docker inspect -f '{{.State.Status}} running={{.State.Running}} exitCode={{.State.ExitCode}}' moex-paper-window < /dev/null)"

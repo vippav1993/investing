@@ -40,26 +40,31 @@ from moex_agent.data.corporate_calendar import is_moex_main_trading_day
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _ssh_command_prefix(vps_ip: str) -> list[str]:
+def _ssh_command_prefix(vps_ip: str, *, direct: bool = True) -> list[str]:
     import shutil as _shutil
 
     ssh_win = Path(r"C:\Windows\System32\OpenSSH\ssh.exe")
     ssh_exe = str(ssh_win) if ssh_win.is_file() else (_shutil.which("ssh") or "ssh")
     cfg = Path.home() / ".moex_ssh_relay" / "ssh_config"
+    ssh_user = os.environ.get("MOEX_VPS_SSH_USER", "prolex8y").strip() or "prolex8y"
     args = [
         ssh_exe,
         "-i",
         str(Path.home() / ".ssh" / "yandex_key"),
         "-o",
+        "IdentitiesOnly=yes",
+        "-o",
         "BatchMode=yes",
         "-o",
         "StrictHostKeyChecking=accept-new",
         "-o",
-        "ConnectTimeout=25",
+        "ConnectTimeout=15" if direct else "25",
     ]
-    if cfg.is_file():
+    if direct:
+        args += ["-o", "ProxyCommand=none"]
+    elif cfg.is_file():
         args += ["-F", str(cfg)]
-    args.append(f"yc-user@{vps_ip}")
+    args.append(f"{ssh_user}@{vps_ip}")
     return args
 
 
@@ -76,9 +81,11 @@ def _read_vps_ip_fallback() -> str:
 def _wait_vps_ready(vps_ip: str, max_wait_seconds: int, logger: logging.Logger) -> tuple[bool, str]:
     deadline = time.monotonic() + max(0, max_wait_seconds)
     last_info = ""
+    attempt = 0
     while True:
+        attempt += 1
         cmd = [
-            *_ssh_command_prefix(vps_ip),
+            *_ssh_command_prefix(vps_ip, direct=(attempt % 3 != 0)),
             "sudo -n bash -c 'curl -fsS http://127.0.0.1:8000/readyz' < /dev/null",
         ]
         try:
@@ -453,7 +460,7 @@ def pre_stop_graceful_paper_and_pull(vps_ip: str, logger: logging.Logger) -> dic
     try:
         remote_cmd = (
             'sudo -n bash -c \'if [ "$(docker inspect -f {{.State.Running}} moex-paper-window 2>/dev/null)" = "true" ]; '
-            "then docker stop --signal=INT --time=20 moex-paper-window </dev/null; else echo not_running; fi'"
+            "then docker stop --signal=INT --timeout=20 moex-paper-window </dev/null; else echo not_running; fi'"
         )
         p = subprocess.run(  # noqa: S603 - fixed OpenSSH args for graceful container stop
             [*_ssh_command_prefix(vps_ip), remote_cmd],

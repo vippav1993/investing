@@ -81,24 +81,29 @@ def find_kimi_exe() -> Path | None:
     return Path(which) if which else None
 
 
-def ssh_command_prefix(vps_ip: str) -> list[str]:
+def ssh_command_prefix(vps_ip: str, *, direct: bool = True) -> list[str]:
     ssh_win = Path(r"C:\Windows\System32\OpenSSH\ssh.exe")
     ssh_exe = str(ssh_win) if ssh_win.is_file() else (shutil.which("ssh") or "ssh")
     cfg = Path.home() / ".moex_ssh_relay" / "ssh_config"
+    ssh_user = os.environ.get("MOEX_VPS_SSH_USER", "prolex8y").strip() or "prolex8y"
     args = [
         ssh_exe,
         "-i",
         str(Path.home() / ".ssh" / "yandex_key"),
         "-o",
+        "IdentitiesOnly=yes",
+        "-o",
         "BatchMode=yes",
         "-o",
         "StrictHostKeyChecking=accept-new",
         "-o",
-        "ConnectTimeout=25",
+        "ConnectTimeout=15" if direct else "25",
     ]
-    if cfg.is_file():
+    if direct:
+        args += ["-o", "ProxyCommand=none"]
+    elif cfg.is_file():
         args += ["-F", str(cfg)]
-    args.append(f"yc-user@{vps_ip}")
+    args.append(f"{ssh_user}@{vps_ip}")
     return args
 
 
@@ -126,7 +131,7 @@ def check_vps_ready(vps_ip: str, max_wait_seconds: int, logger: logging.Logger) 
     while True:
         attempt += 1
         cmd = [
-            *ssh_command_prefix(vps_ip),
+            *ssh_command_prefix(vps_ip, direct=(attempt % 3 != 0)),
             "sudo -n bash -c 'curl -fsS http://127.0.0.1:8000/readyz' < /dev/null",
         ]
         try:
@@ -176,32 +181,43 @@ def notify_telegram(text: str, dotenv: dict[str, str], vps_ip: str, logger: logg
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310 - https only
+                with urllib.request.urlopen(req, timeout=6) as resp:  # noqa: S310 - https only
                     body = json.loads(resp.read().decode("utf-8"))
                     if body.get("ok"):
                         return True
                     logger.warning("Telegram send not ok: %s", str(body)[:200])
             except Exception as exc:
                 logger.warning("Telegram send failed (%s): %s", type(exc).__name__, str(exc)[:160])
-    # Fallback via VPS container env (token stays on VPS or passes via stdin bytes only, never in argv).
+    # Fallback via VPS container: one JSON {token, text} in a single base64 stdin line (no separators or offsets).
+    # Token travels only inside encrypted SSH stdin (never in argv, never in logs); message text keeps every UTF-8 byte.
     import base64
 
     wrapper = (
-        "import sys,os,re,httpx\n"
-        "data=sys.stdin.buffer.read()\n"
-        "sep=data.find(b'\\n---TG_SEP---\\n')\n"
-        "tok=data[:sep].decode('utf-8'); msg=data[sep+15:].decode('utf-8')\n"
+        "import sys,os,re,base64,json,httpx\n"
+        "d=json.loads(base64.b64decode(sys.stdin.buffer.read()).decode('utf-8'))\n"
+        "msg=d['text']; tok=(d.get('token') or os.environ.get('TELEGRAM_BOT_TOKEN','')).strip()\n"
         "ids=[int(x) for x in re.findall(r'-?\\d+', (os.environ.get('TELEGRAM_ALERT_CHAT_IDS') or os.environ.get('TELEGRAM_L2_ALLOWED_CHAT_IDS') or ''))]\n"
         "ok=False\n"
-        "with httpx.Client(timeout=15.0) as c:\n"
-        "    for cid in ids[:2]:\n"
-        "        r=c.post('https://api.telegram.org/bot'+tok+'/sendMessage', json={'chat_id':cid,'text':msg[:3900]})\n"
-        "        ok = ok or (r.status_code==200)\n"
+        "if tok and ids:\n"
+        "    with httpx.Client(timeout=20.0) as c:\n"
+        "        for cid in ids[:2]:\n"
+        "            try:\n"
+        "                r=c.post('https://api.telegram.org/bot'+tok+'/sendMessage', json={'chat_id':cid,'text':msg[:3900],'disable_web_page_preview':True})\n"
+        "                if r.status_code==200 and r.json().get('ok') is True:\n"
+        "                    ok=True\n"
+        "                else:\n"
+        "                    sys.stderr.write('TG_HTTP_'+str(r.status_code)+'\\n')\n"
+        "            except Exception as e:\n"
+        "                sys.stderr.write('TG_EXC_'+type(e).__name__+'\\n')\n"
+        "else:\n"
+        "    sys.stderr.write('TG_MISSING_TOKEN_OR_CHAT\\n')\n"
         "sys.exit(0 if ok else 3)\n"
     )
     b64_code = base64.b64encode(wrapper.encode("utf-8")).decode("ascii")
-    tok_for_remote = token or ""
-    stdin_bytes = tok_for_remote.encode("utf-8") + b"\n---TG_SEP---\n" + clean.encode("utf-8")
+    payload_bytes = json.dumps({"token": token or "", "text": clean}, ensure_ascii=False).encode(
+        "utf-8"
+    )
+    stdin_bytes = base64.b64encode(payload_bytes)
     remote_py_cmd = f"import base64;exec(base64.b64decode('{b64_code}').decode('utf-8'))"
     base = [
         *ssh_command_prefix(vps_ip),
@@ -211,7 +227,15 @@ def notify_telegram(text: str, dotenv: dict[str, str], vps_ip: str, logger: logg
         p = subprocess.run(  # noqa: S603 - fixed docker exec argv via OpenSSH
             base, input=stdin_bytes, capture_output=True, timeout=45, check=False
         )
-        return p.returncode == 0
+        if p.returncode == 0:
+            return True
+        err_raw = (p.stderr or b"").decode("utf-8", "replace")
+        logger.warning(
+            "Fallback Telegram via VPS returned rc=%s: %s",
+            p.returncode,
+            mask_secrets(err_raw, [token])[:200],
+        )
+        return False
     except Exception as exc:
         logger.warning("Fallback Telegram via VPS failed (%s)", type(exc).__name__)
         return False

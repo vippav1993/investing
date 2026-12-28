@@ -1,0 +1,29 @@
+title = "MOEX-Agent gitleaks config"
+
+[extend]
+useDefault = true
+
+# Narrow, rule-scoped false-positive exceptions only (condition = "AND"):
+# both the exact file path AND the specific non-secret line pattern must match.
+# Real secrets in other files, or other secret types in these files, are still detected.
+
+[[allowlists]]
+description = "Synthetic RSA-2048 test keypair for JWT PS256 unit tests only (never used outside tests)"
+condition = "AND"
+paths = ['''^tests/scripts/test_scheduled_jobs_and_power\.py$''']
+regexes = ['''-----BEGIN (RSA )?PRIVATE KEY-----''']
+regexTarget = "line"
+
+[[allowlists]]
+description = "Negative-auth test literal wrong-key-123456 asserting HTTP 401 (not a real credential)"
+condition = "AND"
+paths = ['''^tests/api/test_analytics_api\.py$''']
+regexes = ['''"X-API-Key": "wrong-key-123456"''']
+regexTarget = "line"
+
+[[allowlists]]
+description = "Python attribute equality idempotency_key == ... matched by generic-api-key via 'key=' substring"
+condition = "AND"
+paths = ['''^tests/db/test_paper_daemon_and_l2_db\.py$''']
+regexes = ['''\.idempotency_key\s*==\s*''']
+regexTarget = "line"

@@ -112,6 +112,13 @@ def read_vps_ip() -> str:
     return "153.51.182.81"
 
 
+def _git_bash_path(path: Path) -> str:
+    s = str(path.resolve()).replace("\\", "/")
+    if len(s) >= 3 and s[1] == ":":
+        return f"/{s[0].lower()}/{s[3:]}"
+    return s
+
+
 def check_vps_ready(vps_ip: str, max_wait_seconds: int, logger: logging.Logger) -> tuple[bool, str]:
     deadline = time.monotonic() + max(0, max_wait_seconds)
     attempt = 0
@@ -309,10 +316,13 @@ def main(argv: list[str] | None = None) -> int:
     timeout_s = args.timeout_seconds if args.timeout_seconds > 0 else default_timeout
 
     raw_template = template_path.read_text(encoding="utf-8")
+    vps_ip_file = Path.home() / "Desktop" / "MOEX_VPS_IP.txt"
     filled_prompt = (
         raw_template.replace("{{TODAY_MSK}}", today.isoformat())
         .replace("{{RUN_STARTED_MSK}}", now_msk.strftime("%Y-%m-%d %H:%M:%S МСК"))
         .replace("{{TIME_BUDGET_MINUTES}}", str(budget_min))
+        .replace("{{REPO_ROOT}}", str(ROOT))
+        .replace("{{VPS_IP_FILE_BASH}}", _git_bash_path(vps_ip_file))
     )
     filled_prompt_path = prompt_dir / f"{today.isoformat()}_{args.kind}_{stamp}.md"
     filled_prompt_path.write_text(filled_prompt, encoding="utf-8")

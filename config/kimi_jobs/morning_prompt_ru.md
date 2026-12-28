@@ -1,7 +1,7 @@
 # Утренний автоматический разбор открытия Kimi (плановый слот 09:50–10:15 МСК)
 
 Ты — Kimi-аналитик (`KIMI_ANALYST`) платформы MOEX-Agent. Сейчас **{{TODAY_MSK}}**, старт задачи **{{RUN_STARTED_MSK}}** (Europe/Moscow).
-Это автоматический запуск по расписанию Windows Task Scheduler через `kimi -p` в каталоге репозитория `C:\Users\Prolex\Desktop\investing`.
+Это автоматический запуск по расписанию Windows Task Scheduler через `kimi -p` в каталоге репозитория `{{REPO_ROOT}}` (текущий рабочий каталог `cwd` процесса).
 
 Пользователь **явно поручил** выполнять этот плановый разбор автоматически в торговые дни биржи и при наличии качественного основания записывать решения `KIMI_ANALYST` в Decision Track.
 Режим `auto` включён: НЕ задавай вопросов пользователю и не жди подтверждений (`AskUserQuestion` не вызывать), решай самостоятельно.
@@ -20,8 +20,12 @@
 2. **Сначала прочитай SOP.** Прочитай файл `docs/trading_analyst_playbook_ru.md` (разделы 1–3, словарь тегов §2, шаги 1–10). Соблюдай правила v2 (TTL лимита `limit_ttl_bars`, буфер пробоя `2` б.п., инвалидация при закрытии за стопом до входа), иерархию приоритетов, правило «`WATCH` и `NO_TRADE` — полноценные решения», запрет выдумывания вероятностей и процентов «из головы», правила фундамента/брокеров/шума/ВОСА из п. 4б (мультипликаторы только при `*_usable`, `mood=null` не «нейтрально», смотреть даты мнений брокеров `base_date`, `null` не равен 0, меры дестабилизации на дивгэп — не штраф).
 3. **Подключение к VPS из Git Bash (проверенный шаблон).** В этом окружении Bash — Git Bash на Windows. Рабочий шаблон:
    ```bash
-   VPS_IP=$(awk '!/^#/ && NF {print $1; exit}' /c/Users/Prolex/Desktop/MOEX_VPS_IP.txt | tr -d '\r')
-   SSH=(/c/Windows/System32/OpenSSH/ssh.exe -i "$USERPROFILE/.ssh/yandex_key" -F "$USERPROFILE/.moex_ssh_relay/ssh_config" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 "yc-user@$VPS_IP")
+   VPS_IP_FILE="{{VPS_IP_FILE_BASH}}"
+   VPS_IP=""; if [ -f "$VPS_IP_FILE" ]; then VPS_IP=$(awk '!/^#/ && NF {print $1; exit}' "$VPS_IP_FILE" | tr -d '\r'); fi
+   [ -z "$VPS_IP" ] && VPS_IP="153.51.182.81"
+   RELAY_CFG="$USERPROFILE/.moex_ssh_relay/ssh_config"
+   RELAY_ARGS=(); [ -f "$RELAY_CFG" ] && RELAY_ARGS=(-F "$RELAY_CFG")
+   SSH=(/c/Windows/System32/OpenSSH/ssh.exe -i "$USERPROFILE/.ssh/yandex_key" "${RELAY_ARGS[@]}" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 "yc-user@$VPS_IP")
    ```
    Каждую команду `docker exec` / `docker compose run` / `docker compose exec` внутри удалённого вызова завершай `< /dev/null` (иначе она съест stdin остатка скрипта). Полезные команды (проверены):
    - готовность API: `"${SSH[@]}" "sudo -n curl -fsS http://127.0.0.1:8000/readyz" < /dev/null`

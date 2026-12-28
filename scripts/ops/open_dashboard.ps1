@@ -6,7 +6,8 @@ param(
     [string]$VpsHost = "",
     [string]$SshUser = "yc-user",
     [string]$SshKey = (Join-Path $env:USERPROFILE ".ssh\yandex_key"),
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [switch]$AllowLocalFallback
 )
 
 $ErrorActionPreference = "Stop"
@@ -47,13 +48,34 @@ function Test-TunnelFullPage([int]$localPort) {
     }
 }
 
-function Test-TcpPort([string]$hostName, [int]$portNumber, [int]$timeoutMs = 2500) {
+function Test-ApiToken([int]$localPort, [string]$apiToken) {
+    try {
+        $r = Invoke-WebRequest -UseBasicParsing -Uri ("http://127.0.0.1:" + $localPort + "/internal/v1/analytics/context") -Headers @{ "X-API-Key" = $apiToken } -TimeoutSec 10
+        return ($r.StatusCode -eq 200)
+    } catch {
+        return $false
+    }
+}
+
+function Test-SshBanner([string]$hostName, [int]$portNumber, [int]$timeoutMs = 4000) {
+    # Corporate firewalls/DPI often accept TCP SYN-ACK on port 22 and then blackhole SSH banners.
+    # Require an actual SSH-2.0/1.x banner within timeout before choosing the direct SSH route.
     $client = New-Object System.Net.Sockets.TcpClient
     try {
         $async = $client.BeginConnect($hostName, $portNumber, $null, $null)
         if (-not $async.AsyncWaitHandle.WaitOne($timeoutMs)) { return $false }
         $client.EndConnect($async)
-        return $client.Connected
+        $client.ReceiveTimeout = $timeoutMs
+        $stream = $client.GetStream()
+        $stream.ReadTimeout = $timeoutMs
+        $buf = New-Object byte[] 5
+        $read = 0
+        while ($read -lt 5) {
+            $n = $stream.Read($buf, $read, 5 - $read)
+            if ($n -le 0) { return $false }
+            $read += $n
+        }
+        return ([System.Text.Encoding]::ASCII.GetString($buf, 0, 5) -eq "SSH-")
     } catch {
         return $false
     } finally {
@@ -69,17 +91,51 @@ if (-not (Test-Path $envPath)) {
 }
 
 $token = $null
+$localApiPort = "8000"
 foreach ($line in Get-Content $envPath -Encoding UTF8) {
     $trim = $line.Trim()
     if ($trim.StartsWith("API_TOKEN=") -and -not $trim.StartsWith("#")) {
         $token = $trim.Substring("API_TOKEN=".Length).Trim()
-        break
+    } elseif ($trim.StartsWith("API_PORT=") -and -not $trim.StartsWith("#")) {
+        $localApiPort = $trim.Substring("API_PORT=".Length).Trim()
     }
 }
 if ([string]::IsNullOrWhiteSpace($token)) {
     throw "API_TOKEN is missing or empty in $envPath"
 }
+
+function Open-LocalDashboard([string]$reason) {
+    $localUrl = "http://127.0.0.1:$localApiPort"
+    Write-Step ("VPS dashboard is unavailable (" + $reason + ").")
+    Write-Warning ("Opening LOCAL Docker dashboard on $localUrl (local DB on this PC, NOT the VPS live paper data).")
+    $lp = [int]$localApiPort
+    if (-not ((Test-ApiReady $lp) -and (Test-ApiToken $lp $token))) {
+        $dockerExe = (Get-Command docker -ErrorAction SilentlyContinue)
+        if ($null -ne $dockerExe) {
+            Push-Location $repoRoot
+            try {
+                & docker compose up -d --wait 2>&1 | Out-Null
+            } finally {
+                Pop-Location
+            }
+        }
+    }
+    if (-not (Test-ApiReady $lp) -or -not (Test-TunnelFullPage $lp) -or -not (Test-ApiToken $lp $token)) {
+        throw "Local dashboard at $localUrl is not ready or local .env API_TOKEN does not match the local app container."
+    }
+    $localKey = [uri]::EscapeDataString($token)
+    $localFull = $localUrl + "/dashboard#key=" + $localKey
+    if (-not $NoBrowser) {
+        Start-Process $localFull
+    }
+    return
+}
+
 if (-not (Test-Path $SshKey)) {
+    if ($AllowLocalFallback) {
+        Open-LocalDashboard ("SSH key not found at $SshKey")
+        exit 0
+    }
     throw "SSH key not found at $SshKey"
 }
 
@@ -88,7 +144,8 @@ if (-not (Test-Path $SshExe)) {
     $SshExe = "ssh.exe"
 }
 
-if ((Test-ApiReady $Port) -and (Test-TunnelFullPage $Port)) {
+try {
+if ((Test-ApiReady $Port) -and (Test-TunnelFullPage $Port) -and (Test-ApiToken $Port $token)) {
     Write-Step "Existing local tunnel on 127.0.0.1:$Port already serves a healthy API; reusing it."
 } else {
     # Port may be held by a stale ssh forward to this same VPS that no longer passes traffic.
@@ -121,17 +178,18 @@ if ((Test-ApiReady $Port) -and (Test-TunnelFullPage $Port)) {
         "-N",
         "-L", ("127.0.0.1:" + $Port + ":127.0.0.1:8000")
     )
-    # Direct TCP route to VPS SSH is fastest and has no third-party proxies.
-    # Only fall back to optional local relay ssh_config if direct port 22 is unreachable.
+    # Direct route is used only when a real SSH banner arrives; firewalls that spoof TCP SYN-ACK
+    # (banner blackholed) must fall back to relay ssh_config if present.
     $localRelayCfg = Join-Path $env:USERPROFILE ".moex_ssh_relay\ssh_config"
-    if (Test-TcpPort $VpsHost 22 2500) {
-        Write-Step "Direct TCP to ${VpsHost}:22 is reachable; using direct SSH tunnel without relays."
+    if (Test-SshBanner $VpsHost 22 4000) {
+        Write-Step "Direct SSH banner from ${VpsHost}:22 confirmed; using direct SSH tunnel without relays."
         $sshArgs = @("-o", "ConnectTimeout=10") + $sshArgs
     } elseif (Test-Path -LiteralPath $localRelayCfg) {
-        Write-Step "Direct TCP to ${VpsHost}:22 is unreachable (ISP block); falling back to relay ssh_config."
+        Write-Step "Direct SSH banner not received (ISP/firewall filter); using relay ssh_config."
         $sshArgs = @("-o", "ConnectTimeout=45") + $sshArgs
         $sshArgs += @("-F", $localRelayCfg)
     } else {
+        Write-Step "Direct SSH banner not received and no relay config found; trying direct SSH with short timeout."
         $sshArgs = @("-o", "ConnectTimeout=10") + $sshArgs
     }
     $sshArgs += ($SshUser + "@" + $VpsHost)
@@ -167,6 +225,13 @@ if ((Test-ApiReady $Port) -and (Test-TunnelFullPage $Port)) {
     if (-not $ready) {
         throw "API did not become ready through SSH tunnel within ~21s on port $Port (see $errLog)."
     }
+}
+} catch {
+    if ($AllowLocalFallback) {
+        Open-LocalDashboard ($_.Exception.Message)
+        exit 0
+    }
+    throw
 }
 
 $encodedKey = [uri]::EscapeDataString($token)

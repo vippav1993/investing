@@ -295,6 +295,11 @@ def test_power_dry_run_checks_auth_without_force_on_any_calendar_date(
     assert calls == ["load_key", "iam", "get", "load_key", "iam", "get"]
 
 
+def test_git_bash_path_converts_windows_drive() -> None:
+    got = kimi_runner._git_bash_path(Path("C:/Users/ExampleUser/Desktop/MOEX_VPS_IP.txt"))
+    assert got == "/c/Users/ExampleUser/Desktop/MOEX_VPS_IP.txt"
+
+
 def test_kimi_runner_passes_prompt_text_to_p_flag_not_file_flag(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -332,6 +337,10 @@ def test_kimi_runner_passes_prompt_text_to_p_flag_not_file_flag(
     assert len(argv[2]) < 30000
     assert "{{TODAY_MSK}}" not in argv[2]
     assert "{{TIME_BUDGET_MINUTES}}" not in argv[2]
+    assert "{{REPO_ROOT}}" not in argv[2]
+    assert "{{VPS_IP_FILE_BASH}}" not in argv[2]
+    assert "/c/Users/Prolex/" not in argv[2]
+    assert str(kimi_runner.ROOT) in argv[2]
     assert "KIMI_ANALYST" in argv[2]
 
     st = json.loads((tmp_path / "last_morning_status.json").read_text(encoding="utf-8"))

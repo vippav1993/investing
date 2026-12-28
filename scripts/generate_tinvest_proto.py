@@ -42,7 +42,7 @@ def _rewrite_imports(path: Path) -> None:
         text,
         flags=re.MULTILINE,
     )
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def generate() -> dict[str, bytes]:
@@ -108,6 +108,10 @@ def generate() -> dict[str, bytes]:
     return generated
 
 
+def _lf(data: bytes) -> bytes:
+    return data.replace(b"\r\n", b"\n")
+
+
 def _google_commit() -> str:
     text = (GOOGLEAPIS_DIR / "PROVENANCE.txt").read_text(encoding="utf-8")
     for line in text.splitlines():
@@ -129,12 +133,11 @@ def main() -> int:
         if name.endswith((".py", ".pyi", ".json")) and name not in expected_names
     }
     if args.check:
-        current = {
-            name: (OUT_DIR / name).read_bytes()
-            for name in expected_names
-            if (OUT_DIR / name).exists()
-        }
-        if current != generated or stale:
+        same = all(
+            (OUT_DIR / name).exists() and _lf((OUT_DIR / name).read_bytes()) == _lf(content)
+            for name, content in generated.items()
+        )
+        if not same or stale:
             print(
                 "Generated T-Invest stubs differ; run python scripts/generate_tinvest_proto.py",
                 file=sys.stderr,

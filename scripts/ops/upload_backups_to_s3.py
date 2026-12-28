@@ -139,7 +139,7 @@ def verify_remote_object(
         raise RuntimeError(
             f"S3 ContentLength mismatch for {key}: remote={head.get('ContentLength')} expected={expected_size}"
         )
-    meta = head.get("Metadata") or {}
+    meta = {str(k).lower(): str(v) for k, v in (head.get("Metadata") or {}).items()}
     if meta.get("sha256") != expected_sha:
         raise RuntimeError(f"S3 metadata sha256 mismatch for {key}")
 
@@ -181,12 +181,11 @@ def upload_one_dump(client: Any, bucket: str, prefix: str, local_path: Path) -> 
         verify_remote_object(client, bucket, key, size, sha_hex)
         already = True
     except Exception as exc:
-        if _is_not_found_error(exc):
-            already = False
-        elif "S3 " in str(exc) and "mismatch" in str(exc):
-            raise
-        else:
-            already = False
+        if not _is_not_found_error(exc):
+            sys.stderr.write(
+                f"existing S3 object {key} failed pre-check ({type(exc).__name__}); re-uploading from local dump\n"
+            )
+        already = False
 
     if already:
         return {

@@ -45,7 +45,8 @@ class FakeS3Client:
         if key not in self.objects:
             raise FakeNotFoundError()
         data, meta, _lm = self.objects[key]
-        return {"ContentLength": len(data), "Metadata": meta}
+        # Yandex Object Storage returns metadata keys capitalized (e.g. "Sha256") on head_object.
+        return {"ContentLength": len(data), "Metadata": {k.capitalize(): v for k, v in meta.items()}}
 
     def get_object(self, **kw: Any) -> dict[str, object]:
         data, _meta, _lm = self.objects[kw["Key"]]
@@ -135,6 +136,23 @@ def test_bad_readback_object_is_removed_and_raises(tmp_path: Path) -> None:
         s3b.verify_remote_object(fake, "b", key, dump.stat().st_size, sha)
 
 
+def test_mismatched_existing_object_is_reuploaded_and_healed(tmp_path: Path) -> None:
+    dump = tmp_path / "moex_20261228T163501Z_cccc.dump"
+    dump.write_bytes(b"expected-content" * 50)
+    fake = FakeS3Client()
+    key = "pfx/" + dump.name
+    fake.objects[key] = (b"stale-bytes", {"sha256": "stale"}, datetime.now(UTC))
+
+    res = s3b.upload_one_dump(fake, "b", "pfx/", dump)
+    assert res["status"] == "uploaded_verified"
+    assert fake.upload_calls == 1
+    assert fake.objects[key][0] == dump.read_bytes()
+
+    res_again = s3b.upload_one_dump(fake, "b", "pfx/", dump)
+    assert res_again["status"] == "already_present_verified"
+    assert fake.upload_calls == 1
+
+
 def test_rotation_deletes_only_own_old_dumps_and_keeps_other_keys() -> None:
     fake = FakeS3Client()
     now = datetime(2026, 12, 28, 16, 40, tzinfo=UTC)
@@ -195,7 +213,12 @@ def test_failure_returns_rc1_and_sends_alert(
 
     monkeypatch.setattr(s3b, "build_s3_client", lambda _cfg: BrokenS3())
     alerts: list[str] = []
-    monkeypatch.setattr(s3b, "notify_telegram_error", lambda _d, msg: alerts.append(msg) or True)
+
+    def _fake_alert(_d: Path, msg: str) -> bool:
+        alerts.append(msg)
+        return True
+
+    monkeypatch.setattr(s3b, "notify_telegram_error", _fake_alert)
 
     rc = s3b.main(["--config", str(cfg_file), "--local-dir", str(dump_dir), "--latest", "1"])
     assert rc == 1

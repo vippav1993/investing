@@ -83,21 +83,25 @@ jobs:
       - name: Import-linter contracts
         run: uv run lint-imports pyproject.toml
 
-      - name: Install PostgreSQL 16 client tools (real binaries, not pg_wrapper)
+      - name: Extract PostgreSQL 16 client binaries from pinned postgres image
         run: |
           set -euo pipefail
-          if [ ! -x /usr/lib/postgresql/16/bin/pg_dump ]; then
-            if ! apt-cache policy postgresql-client-16 | grep -q 'Candidate: [0-9]'; then
-              sudo apt-get update -qq
-            fi
-            sudo apt-get install -y --no-install-recommends postgresql-client-16 || {
-              sudo apt-get update -qq
-              sudo apt-get install -y --no-install-recommends postgresql-common
-              sudo apt-get install -y --no-install-recommends postgresql-client-16
-            }
-          fi
-          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
-          /usr/lib/postgresql/16/bin/pg_dump --version
+          IMG="postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa"
+          mkdir -p /tmp/pg16
+          docker run --rm --entrypoint bash "$IMG" -lc '
+            set -e
+            mkdir -p /out/bin /out/lib
+            cp -L /usr/lib/postgresql/16/bin/pg_dump /usr/lib/postgresql/16/bin/pg_restore /out/bin/
+            for f in $(ldd /usr/lib/postgresql/16/bin/pg_dump /usr/lib/postgresql/16/bin/pg_restore | grep -o "/[^ ]*\.so[^ ]*" | sort -u); do
+              base=$(basename "$f")
+              case "$base" in libc.so*|libm.so*|libpthread*|libdl.so*|librt.so*|ld-linux*) continue ;; esac
+              cp -L "$f" "/out/lib/$base"
+            done
+            tar -C /out -cf - .
+          ' | tar -C /tmp/pg16 -xf -
+          echo "/tmp/pg16/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=/tmp/pg16/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          LD_LIBRARY_PATH=/tmp/pg16/lib /tmp/pg16/bin/pg_dump --version
 
       - name: Alembic upgrade head on empty database
         env:

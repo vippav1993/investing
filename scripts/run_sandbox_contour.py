@@ -8,7 +8,8 @@ What runs in ONE supervised PaperDaemon process:
 - Closed 1m (or chosen --timeframe) real candles from T-Invest GetCandles (is_complete=True only).
 - Live quotes: default unary-poll GetOrderBook+GetTradingStatus (24/7 on sandbox; honest
   orderbook_consistent=False because unary response lacks broker stream consistency flag) or
-  --quote-source stream (MarketDataStream orderbook frames with broker is_consistent flag).
+  --quote-source stream (MarketDataStream orderbook frames with broker is_consistent flag,
+  auto-reconnect on RPC deadline/stream close with backoff, rolling stream timeout 1800s).
 - StrategyEngineService: signals/risk_decisions/outbox (never calls EMS directly).
 - Real PeriodicReconcileRunner against TInvestSandboxBrokerClient (live broker positions/cash/open
   orders vs PostgreSQL ledgers; pre-start reconcile MUST be clean or script refuses to start).
@@ -24,8 +25,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import sys
+from collections.abc import AsyncIterator, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -74,6 +78,7 @@ from moex_agent.core.barriers import (  # noqa: E402
     check_startup_barriers,
 )
 from moex_agent.core.enums import AssetType, AutonomyLevel, KillSwitchMode, TradingEnv  # noqa: E402
+from moex_agent.core.messages import QuoteEvent  # noqa: E402
 from moex_agent.core.time import SystemClock  # noqa: E402
 from moex_agent.execution.approvals_db import EngineL2ApprovalConsumer  # noqa: E402
 from moex_agent.execution.ems import EmsController  # noqa: E402
@@ -100,6 +105,48 @@ INSTRUMENTS_SERVICE = "tinkoff.public.invest.api.contract.v1.InstrumentsService"
 DEFAULT_ENDPOINT = "sandbox-invest-public-api.tbank.ru:443"
 EXPECTED_REVISION = "0001_phase0_schema"
 NUC_CRT = ROOT / "infra" / "certs" / "russian-trusted-root-ca.crt"
+logger = logging.getLogger("run_sandbox_contour")
+
+
+async def reconnecting_quotes_stream(
+    md: TInvestMarketData,
+    instrument_uids: Sequence[str],
+    *,
+    stop_event: asyncio.Event,
+    reconnect_delay_s: float = 3.0,
+) -> AsyncIterator[QuoteEvent]:
+    """Re-subscribe MarketDataStream quotes on RPC deadline, error or clean close until stop_event.
+
+    gRPC stream ``timeout`` bounds total RPC lifetime, so a long-running stream is periodically closed
+    by deadline or by the broker. Reconnecting here (like order/trades stream loops) prevents transient
+    quote stream closures from failing merge_event_streams and stopping PaperDaemon's ingest worker.
+    """
+    if reconnect_delay_s <= 0:
+        raise ValueError("reconnect_delay_s must be > 0")
+    uids = list(instrument_uids)
+    if not uids:
+        raise ValueError("instrument_uids must be non-empty")
+
+    while not stop_event.is_set():
+        reason = "stream_closed"
+        try:
+            async for quote in md.stream_quotes(uids):
+                if stop_event.is_set():
+                    return
+                yield quote
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            reason = type(exc).__name__
+            logger.warning(
+                "market data quote stream interrupted (%s); reconnecting in %.1fs",
+                reason,
+                reconnect_delay_s,
+            )
+        if stop_event.is_set():
+            return
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop_event.wait(), timeout=reconnect_delay_s)
 
 
 def _csv_ints(raw: str) -> frozenset[int]:
@@ -466,8 +513,14 @@ async def _run_sandbox_daemon(
                 clock=clock,
                 session_resolver=session_profile_at_msk,
                 timeout_s=5.0,
+                stream_timeout_s=args.quote_stream_timeout_seconds,
             )
-            quotes_stream = md.stream_quotes(list(risk_specs.keys()))
+            quotes_stream = reconnecting_quotes_stream(
+                md,
+                list(risk_specs.keys()),
+                stop_event=src_stop,
+                reconnect_delay_s=args.quote_stream_reconnect_seconds,
+            )
         else:
             md_u = TInvestMarketData(
                 transport,
@@ -530,6 +583,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--history-window-minutes", type=int, default=240)
     p.add_argument("--quote-source", choices=["unary-poll", "stream"], default="unary-poll")
     p.add_argument("--quote-poll-seconds", type=float, default=1.0)
+    p.add_argument("--quote-stream-timeout-seconds", type=float, default=1800.0)
+    p.add_argument("--quote-stream-reconnect-seconds", type=float, default=3.0)
     p.add_argument("--reconcile-interval-seconds", type=float, default=60.0)
     p.add_argument("--health-interval-seconds", type=float, default=3.0)
     p.add_argument("--commission-rate", type=Decimal, default=Decimal("0.0005"))
@@ -565,10 +620,12 @@ def main(argv: list[str] | None = None) -> int:
     if (
         args.candle_poll_seconds <= 0
         or args.quote_poll_seconds <= 0
+        or args.quote_stream_timeout_seconds <= 0
+        or args.quote_stream_reconnect_seconds <= 0
         or args.reconcile_interval_seconds < 10
     ):
         print(
-            "Интервалы опроса должны быть > 0, а --reconcile-interval-seconds >= 10.",
+            "Интервалы опроса и таймауты стрима должны быть > 0, а --reconcile-interval-seconds >= 10.",
             file=sys.stderr,
         )
         return 2

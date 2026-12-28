@@ -99,9 +99,16 @@ jobs:
             done
             tar -C /out -cf - .
           ' | tar -C /tmp/pg16 -xf -
+          if ! command -v patchelf >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends patchelf
+          fi
+          for f in /tmp/pg16/lib/*.so* /tmp/pg16/bin/pg_*; do
+            patchelf --set-rpath /tmp/pg16/lib "$f"
+          done
           echo "/tmp/pg16/bin" >> "$GITHUB_PATH"
-          echo "LD_LIBRARY_PATH=/tmp/pg16/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          LD_LIBRARY_PATH=/tmp/pg16/lib /tmp/pg16/bin/pg_dump --version
+          /tmp/pg16/bin/pg_dump --version
+          /tmp/pg16/bin/pg_restore --version
 
       - name: Alembic upgrade head on empty database
         env:

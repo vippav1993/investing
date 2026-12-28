@@ -1,0 +1,8 @@
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Server-local autonomous Kimi analysis (runs ON the VPS as prolex8y, no PC and no SSH required).
+# Cron on VPS runs in UTC: 06:53 UTC = 09:53 MSK (morning open review), 16:43 UTC = 19:43 MSK (evening full cycle).
+# Script itself filters MOEX main-session holidays via exchange-day guard (31.12, 01.01, 07.01 skipped quietly with exit 0).
+# Runs right next to paper window: paper starts 09:45, morning Kimi ends <= ~10:02; evening report 19:25, backups 19:35/19:40, evening Kimi 19:43 ends <= ~19:52.
+53 6 * * 1-5 prolex8y /usr/bin/python3 /opt/investing/scripts/ops/run_server_kimi_job.py --kind morning >> /var/log/moex-kimi-jobs/morning_cron.log 2>&1
+43 16 * * 1-5 prolex8y /usr/bin/python3 /opt/investing/scripts/ops/run_server_kimi_job.py --kind evening >> /var/log/moex-kimi-jobs/evening_cron.log 2>&1

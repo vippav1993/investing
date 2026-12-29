@@ -347,10 +347,6 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
 def _compact_state_for_storage(state: Mapping[str, Any]) -> dict[str, Any]:
     """Bound snapshot size in audit_log without affecting simulation continuity.
 
@@ -366,3 +362,7 @@ def _compact_state_for_storage(state: Mapping[str, Any]) -> dict[str, Any]:
         "В снимке хранятся последние до 300 циклов и до 90 дневных точек NAV; непрерывность позиций/кэша/очереди точная (state для resume полный)."
     )
     return out
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

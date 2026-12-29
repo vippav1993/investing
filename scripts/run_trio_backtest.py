@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -408,7 +409,11 @@ def load_iss_1m_5m_dataset(
         )
 
     all_rows: list[dict[str, Any]] = []
+    day_dir = cache_dir / "daily_5m_v1"
+    day_dir.mkdir(parents=True, exist_ok=True)
     fetched_days = 0
+    cached_day_files = 0
+    downloaded_day_files = 0
     with IssHttpClient(ssl_context=ctx, timeout_s=30.0) as client:
         cur_d = date_from
         while cur_d <= date_to:
@@ -422,82 +427,101 @@ def load_iss_1m_5m_dataset(
                 m_start = datetime.combine(cur_d, time(7, 0), tzinfo=UTC)
                 m_end = datetime.combine(cur_d, time(15, 40), tzinfo=UTC)
             for tkr, uid in selected:
-                raw_1m: list[dict[str, Any]] = []
-                start_off = 0
-                for _page in range(10):
-                    body, ct = client.get_body(
-                        f"/iss/engines/stock/markets/shares/boards/TQBR/securities/{tkr}/candles.json",
-                        {
-                            "from": key_d,
-                            "till": key_d,
-                            "interval": "1",
-                            "start": str(start_off),
-                            "iss.meta": "off",
-                        },
+                day_cache = day_dir / f"{tkr}_{key_d}.json"
+                day_rows: list[dict[str, Any]] | None = None
+                if day_cache.is_file():
+                    try:
+                        loaded_day = json.loads(day_cache.read_text(encoding="utf-8"))
+                        if isinstance(loaded_day, list):
+                            day_rows = loaded_day
+                            cached_day_files += 1
+                    except (ValueError, OSError):
+                        day_rows = None
+                if day_rows is None:
+                    raw_1m: list[dict[str, Any]] = []
+                    start_off = 0
+                    for _page in range(10):
+                        body, ct = client.get_body(
+                            f"/iss/engines/stock/markets/shares/boards/TQBR/securities/{tkr}/candles.json",
+                            {
+                                "from": key_d,
+                                "till": key_d,
+                                "interval": "1",
+                                "start": str(start_off),
+                                "iss.meta": "off",
+                            },
+                        )
+                        rows_page = parse_iss_block(body, ct, "candles")
+                        if not rows_page:
+                            break
+                        raw_1m.extend(rows_page)
+                        if len(rows_page) < 500:
+                            break
+                        start_off += len(rows_page)
+                    buckets: dict[datetime, list[dict[str, Any]]] = {}
+                    for r1 in raw_1m:
+                        b_dt = datetime.fromisoformat(str(r1["begin"])).replace(tzinfo=UTC)
+                        if b_dt < m_start or b_dt >= m_end:
+                            continue
+                        b5 = b_dt.replace(minute=(b_dt.minute // 5) * 5, second=0, microsecond=0)
+                        if b5 + timedelta(minutes=5) > m_end:
+                            continue
+                        buckets.setdefault(b5, []).append(r1)
+                    ls_day = 1
+                    for lfrom, lsz in lot_hist.get(uid, []):
+                        if lfrom <= datetime.combine(cur_d, time(23, 59), tzinfo=UTC):
+                            ls_day = lsz
+                        else:
+                            break
+                    day_rows = []
+                    for b5 in sorted(buckets):
+                        rb = sorted(buckets[b5], key=lambda x: str(x["begin"]))
+                        vol_shares = sum(Decimal(str(x["volume"])) for x in rb)
+                        vol_lots = int(vol_shares / Decimal(max(1, ls_day)))
+                        if vol_lots < 1:
+                            continue
+                        o = _d(rb[0]["open"])
+                        h = max(max(_d(x["high"]) for x in rb), o)
+                        lo_v = min(min(_d(x["low"]) for x in rb), o)
+                        c = _d(rb[-1]["close"])
+                        h = max(h, c)
+                        lo_v = min(lo_v, c)
+                        day_rows.append(
+                            {
+                                "instrument_uid": uid,
+                                "start_ts": b5.isoformat(),
+                                "end_ts": (b5 + timedelta(minutes=5)).isoformat(),
+                                "available_ts": (b5 + timedelta(minutes=5)).isoformat(),
+                                "open": str(o),
+                                "high": str(h),
+                                "low": str(lo_v),
+                                "close": str(c),
+                                "volume_lots": vol_lots,
+                                "source": "ISS_1M_AGG_5M",
+                            }
+                        )
+                    tmp_day = day_cache.with_suffix(f".{os.getpid()}.tmp")
+                    tmp_day.write_text(
+                        json.dumps(day_rows, ensure_ascii=False, separators=(",", ":")),
+                        encoding="utf-8",
                     )
-                    rows_page = parse_iss_block(body, ct, "candles")
-                    if not rows_page:
-                        break
-                    raw_1m.extend(rows_page)
-                    if len(rows_page) < 500:
-                        break
-                    start_off += len(rows_page)
-                if not raw_1m:
-                    continue
-                buckets: dict[datetime, list[dict[str, Any]]] = {}
-                for r1 in raw_1m:
-                    b_dt = datetime.fromisoformat(str(r1["begin"])).replace(tzinfo=UTC)
-                    if b_dt < m_start or b_dt >= m_end:
-                        continue
-                    b5 = b_dt.replace(minute=(b_dt.minute // 5) * 5, second=0, microsecond=0)
-                    if b5 + timedelta(minutes=5) > m_end:
-                        continue
-                    buckets.setdefault(b5, []).append(r1)
-                ls_day = 1
-                for lfrom, lsz in lot_hist.get(uid, []):
-                    if lfrom <= datetime.combine(cur_d, time(23, 59), tzinfo=UTC):
-                        ls_day = lsz
-                    else:
-                        break
-                for b5 in sorted(buckets):
-                    rb = sorted(buckets[b5], key=lambda x: str(x["begin"]))
-                    vol_shares = sum(Decimal(str(x["volume"])) for x in rb)
-                    vol_lots = int(vol_shares / Decimal(max(1, ls_day)))
-                    if vol_lots < 1:
-                        continue
-                    o = _d(rb[0]["open"])
-                    h = max(max(_d(x["high"]) for x in rb), o)
-                    lo_v = min(min(_d(x["low"]) for x in rb), o)
-                    c = _d(rb[-1]["close"])
-                    h = max(h, c)
-                    lo_v = min(lo_v, c)
-                    all_rows.append(
-                        {
-                            "instrument_uid": uid,
-                            "start_ts": b5.isoformat(),
-                            "end_ts": (b5 + timedelta(minutes=5)).isoformat(),
-                            "available_ts": (b5 + timedelta(minutes=5)).isoformat(),
-                            "open": str(o),
-                            "high": str(h),
-                            "low": str(lo_v),
-                            "close": str(c),
-                            "volume_lots": vol_lots,
-                            "source": "ISS_1M_AGG_5M",
-                        }
-                    )
+                    tmp_day.replace(day_cache)
+                    downloaded_day_files += 1
+                all_rows.extend(day_rows)
             fetched_days += 1
             cur_d += timedelta(days=1)
             if fetched_days % 15 == 0:
                 print(
                     f"[iss-1m] processed {fetched_days} weekdays up to {key_d}, bars_5m={len(all_rows)}",
                     flush=True,
+                    file=sys.stderr,
                 )
 
     meta_dict: dict[str, list[Any]] = {
         uid: [tkr, "TQBR", lot_hist.get(uid, [(datetime.min.replace(tzinfo=UTC), 1)])[-1][1]]
         for tkr, uid in selected
     }
-    tmp_cache = cache_path.with_suffix(".tmp")
+    tmp_cache = cache_path.with_suffix(f".{os.getpid()}.tmp")
     with gzip.open(tmp_cache, "wt", encoding="utf-8") as fh:
         json.dump(
             {"meta_by_uid": meta_dict, "rows": all_rows},
@@ -517,6 +541,9 @@ def load_iss_1m_5m_dataset(
             "date_from": date_from.isoformat(),
             "date_to": date_to.isoformat(),
             "tickers": [t for t, _ in selected],
+            "day_cache_dir": str(day_dir),
+            "cached_day_files": cached_day_files,
+            "downloaded_day_files": downloaded_day_files,
         },
     )
 
@@ -1182,6 +1209,11 @@ def main() -> int:
         help="If >0 (12..24), also file ChangeProposal into Inbox",
     )
     ap.add_argument("--output-json", default=None)
+    ap.add_argument(
+        "--allow-during-window",
+        action="store_true",
+        help="Explicit operator override of 09:40-19:15 MSK window guard for --source iss-1m",
+    )
     args = ap.parse_args()
 
     url = os.environ.get("DATABASE_URL", "").strip()
@@ -1193,7 +1225,7 @@ def main() -> int:
     if (
         args.source == "iss-1m"
         and not args.dry_run
-        and not args.allow_during_window
+        and not getattr(args, "allow_during_window", False)
         and is_paper_trading_window_msk(datetime.now(UTC))
     ):
         raise SystemExit(
@@ -1228,9 +1260,8 @@ def main() -> int:
                 iss_months=max(1, min(12, args.iss_months)),
                 now=datetime.now(UTC),
                 cache_dir=Path(
-                    os.environ.get(
-                        "MOEX_ISS_5M_CACHE_DIR", str(ROOT / "data" / "runtime" / "iss_5m_cache")
-                    )
+                    os.environ.get("MOEX_ISS_5M_CACHE_DIR")
+                    or str(Path(tempfile.gettempdir()) / "moex_iss_5m_cache")
                 ),
             )
             iss_meta["source"] = "MOEX ISS official 1m candles aggregated to main-session 5m"

@@ -2093,7 +2093,7 @@ def build_pipeline_from_bundle(
             "history_depth_note_ru": "Локальные 5m бары в БД покрывают короткое окно с 26.12.2026 — критерий «история ≥ 6 мес.» для таких окон НЕ выполняется (красная галочка в гейте, а не скрытая подмена). Полные бэктесты 6–12 мес. запускаются скриптом с --source iss-1m (агрегация официальных 1m свечей MOEX ISS в 5m по основной сессии с дисковым кэшем и PIT lot_size).",
             "run_command_examples": [
                 "docker exec investing-app-1 python scripts/run_trio_backtest.py --strategy-id trio_donchian_rvol_5m_v1 --source db",
-                'docker exec investing-app-1 python scripts/run_trio_backtest.py --strategy-id trio_bb_rsi_reversion_5m_v1 --source iss-1m --iss-months 6 --top-n 12 --params-json \'{"rsi_long_max":"32"}\' --with-plateau',
+                'docker exec investing-app-1 python scripts/run_trio_backtest.py --strategy-id trio_bb_rsi_reversion_5m_v1 --source iss-1m --iss-months 6 --top-n 12 --params-json \'{"rsi_long_max":"32"}\'',
             ],
             "n_trials_dsr_note_ru": "Повторный просмотр уже посчитанного варианта (тот же params_sha256 + dataset_hash + split) использует сохранённый COMPLETED результат из experiment_trials и НЕ накручивает N_trials. Каждый новый набор параметров/новые данные регистрируются отдельным испытанием (включая соседей для проверки плато и неуспешные запуски — run_registered_experiment пишет и FAILED).",
         },

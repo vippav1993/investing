@@ -2159,11 +2159,11 @@
     const w = c.why_entered || {};
     box.appendChild(infoBanner("Основание сигнала: " + (w.invalidation_note_ru || "не записано в сигнале") + " · Источник: " + (w.entry_source_ru || c.entry_source_ru || "—") + " · Режим: " + (w.entry_regime_ru || c.entry_regime_ru || "—") + " · Фаза: " + (w.session_phase_ru || c.session_phase_ru || "—"), "info"));
     box.appendChild(kvGrid([
-      ["Цена сигнала ref_price", w.signal_ref_price || "—"],
+      ["Цена сигнала ref_price", isNil(w.signal_ref_price) ? "—" : fmtPrice(w.signal_ref_price, 4)],
       ["Лимит входа (max/min)", (w.max_entry_price || "—") + " / " + (w.min_entry_price || "—")],
-      ["Начальный стоп", w.stop_price || c.initial_stop_price || "—"],
-      ["ATR(14) 5m на входе", w.entry_atr_5m || c.entry_atr || "—"],
-      ["Риск-бюджет сигнала ₽", w.risk_budget_rub || "—"],
+      ["Начальный стоп", isNil(w.stop_price || c.initial_stop_price) ? "—" : fmtPrice(w.stop_price || c.initial_stop_price, 4)],
+      ["ATR(14) 5m на входе", isNil(w.entry_atr_5m || c.entry_atr) ? "—" : fmtPrice(w.entry_atr_5m || c.entry_atr, 4)],
+      ["Риск-бюджет сигнала ₽", isNil(w.risk_budget_rub) ? "—" : fmtRub(w.risk_budget_rub)],
       ["Одобрено RiskKernel лотов", w.risk_qty_lots_approved !== null && w.risk_qty_lots_approved !== undefined ? w.risk_qty_lots_approved : "—"],
       ["Лимитная цена RiskKernel", w.risk_limit_price || "—"],
       ["Автономия риска", w.risk_autonomy || "—"],
@@ -2182,7 +2182,7 @@
         ["Лимит ордера", fmtPrice(l.order_limit_price, 4)],
         ["Выдана (МСК)", fmtTimeMsk(l.card_created_at)],
         ["Нажата (МСК)", fmtTimeMsk(l.click_ts)],
-        ["Время реакции / TTL", (l.reaction_seconds !== null ? l.reaction_seconds + " с" : "—") + " / " + (l.ttl_seconds || "—") + " с"],
+        ["Время реакции / TTL", (!isNil(l.reaction_seconds) ? fmtPrice(l.reaction_seconds, 2) + " с" : "—") + " / " + (l.ttl_seconds || "—") + " с"],
         ["Проскальзывание vs карточка", (l.slippage_bps_vs_card !== null ? l.slippage_bps_vs_card.toFixed(2) + " б.п." : "—") + " · " + fmtRub(l.slippage_rub_vs_card, true) + " · в ATR: " + (l.slippage_atr !== null ? l.slippage_atr : "—")]
       ]));
     } else {
@@ -2203,6 +2203,11 @@
         t.tbody.appendChild(tr);
       });
       box.appendChild(t.wrap);
+      const fillCommSum = fills.reduce(function (acc, f) { return acc + (toFin(f.commission_rub) || 0); }, 0);
+      const cycleComm = toFin(c.commission_rub);
+      if (cycleComm !== null && Math.abs(fillCommSum - cycleComm) > 0.01) {
+        box.appendChild(el("p", "qt-kpi-sub", "Комиссия цикла (" + fmtRub(c.commission_rub) + ") списана на уровне ордера и полностью учтена в Net PnL и KPI цикла; в отдельных строках fills поле commission_rub равно 0, поэтому сумма колонки «Комиссия ₽» выше может быть 0,00 ₽."));
+      }
     }
 
     const tech = el("details");
@@ -2233,7 +2238,7 @@
       (toFin(ex.open_risk_pct_of_equity) || 0) > 2.0 ? "card-neg" : "",
       ex.open_risk_formula_ru
     ));
-    kpis.appendChild(metricCard("Макс. риск до стопов на тикер", isNil(ex.max_ticker_stop_risk_pct) ? "—" : fmtPctVal(ex.max_ticker_stop_risk_pct, 2) + "%" + (ex.max_ticker_stop_risk_ticker ? " (" + ex.max_ticker_stop_risk_ticker + ")" : ""), "Рамка v3 на тикер: 0.6% эквити (цель Meta-Allocator, не RiskKernel)", (toFin(ex.max_ticker_stop_risk_pct) || 0) > 0.6 ? "card-warn" : ""));
+    kpis.appendChild(metricCard("Макс. риск до стопов на тикер", isNil(ex.max_ticker_stop_risk_pct) ? "—" : fmtPctVal(ex.max_ticker_stop_risk_pct, 2) + (ex.max_ticker_stop_risk_ticker ? " (" + ex.max_ticker_stop_risk_ticker + ")" : ""), "Рамка v3 на тикер: 0.6% эквити (цель Meta-Allocator, не RiskKernel)", (toFin(ex.max_ticker_stop_risk_pct) || 0) > 0.6 ? "card-warn" : ""));
     kpis.appendChild(metricCard("Объём в локе (самозапирание)", fmtRub(ex.total_lock_rub), "Тикеров с локом: " + (ex.lock_positions_count || 0) + " · гросс-лонг " + fmtRub(ex.gross_long_rub) + " / гросс-шорт " + fmtRub(ex.gross_short_rub), ex.has_locks ? "card-warn" : "", ex.lock_cost_note_ru));
     kpis.appendChild(metricCard("Нетто и гросс экспозиция", "Нетто " + fmtRub(ex.net_exposure_rub) + " / гросс " + fmtRub(ex.gross_exposure_rub), "Нетто = гросс-лонг − гросс-шорт", ""));
     host.appendChild(kpis);
@@ -2545,9 +2550,9 @@
     const rp = el("div", "qt-card");
     rp.appendChild(el("div", "qt-card-title", "Реакция оператора: click_ts − card_created_ts"));
     rp.appendChild(kvGrid([
-      ["Медиана / P90", (isNil(orx.median_seconds) ? "—" : orx.median_seconds + " с") + " / " + (isNil(orx.p90_seconds) ? "—" : orx.p90_seconds + " с")],
-      ["Мин / Макс", (isNil(orx.min_seconds) ? "—" : orx.min_seconds + " с") + " / " + (isNil(orx.max_seconds) ? "—" : orx.max_seconds + " с")],
-      ["Средний TTL / диапазон", (isNil(orx.mean_ttl_seconds) ? "—" : orx.mean_ttl_seconds + " с") + " · " + (isNil(orx.min_ttl_seconds) ? "—" : orx.min_ttl_seconds) + "–" + (isNil(orx.max_ttl_seconds) ? "—" : orx.max_ttl_seconds) + " с"],
+      ["Медиана / P90", (isNil(orx.median_seconds) ? "—" : fmtPrice(orx.median_seconds, 1) + " с") + " / " + (isNil(orx.p90_seconds) ? "—" : fmtPrice(orx.p90_seconds, 1) + " с")],
+      ["Мин / Макс", (isNil(orx.min_seconds) ? "—" : fmtPrice(orx.min_seconds, 1) + " с") + " / " + (isNil(orx.max_seconds) ? "—" : fmtPrice(orx.max_seconds, 1) + " с")],
+      ["Средний TTL / диапазон", (isNil(orx.mean_ttl_seconds) ? "—" : fmtPrice(orx.mean_ttl_seconds, 1) + " с") + " · " + (isNil(orx.min_ttl_seconds) ? "—" : fmtPrice(orx.min_ttl_seconds, 1)) + "–" + (isNil(orx.max_ttl_seconds) ? "—" : fmtPrice(orx.max_ttl_seconds, 1)) + " с"],
       ["В последние 20% TTL", (orx.clicked_in_last_20pct_ttl_count || 0) + " (" + (isNil(orx.clicked_in_last_20pct_ttl_share) ? "—" : fmtPctRatio(orx.clicked_in_last_20pct_ttl_share, 1)) + ")"],
       ["Цена ушла > 0.3 ATR до клика", (orx.clicked_after_price_moved_0_3_atr_count || 0) + " из " + (orx.clicked_price_evaluable_count || 0) + " (" + (isNil(orx.clicked_after_price_moved_0_3_atr_share) ? "—" : fmtPctRatio(orx.clicked_after_price_moved_0_3_atr_share, 1)) + ")"],
       ["Поздние попытки после TTL", (orx.late_attempts_count || 0) + " (медиана: " + (isNil(orx.late_attempt_median_seconds_after_created) ? "—" : orx.late_attempt_median_seconds_after_created + " с") + ")"]
@@ -3467,13 +3472,17 @@
     ]));
 
     const ttlRow = el("div", "qt-bar-row");
-    const ttlNode = el("span", "qt-mono", "TTL: —");
-    ttlNode.setAttribute("data-ttl-expires", p.expires_at || "");
-    ttlNode.setAttribute("data-ttl-pid", p.proposal_id);
-    ttlRow.appendChild(ttlNode);
-    const expMsg = el("span", "qt-kpi-sub");
-    expMsg.setAttribute("data-ttl-exp-message", "1");
-    ttlRow.appendChild(expMsg);
+    if (p.status === "PENDING") {
+      const ttlNode = el("span", "qt-mono", "TTL: —");
+      ttlNode.setAttribute("data-ttl-expires", p.expires_at || "");
+      ttlNode.setAttribute("data-ttl-pid", p.proposal_id);
+      ttlRow.appendChild(ttlNode);
+      const expMsg = el("span", "qt-kpi-sub");
+      expMsg.setAttribute("data-ttl-exp-message", "1");
+      ttlRow.appendChild(expMsg);
+    } else {
+      ttlRow.appendChild(el("span", "qt-kpi-sub", "Заявка закрыта решением («" + (p.status_label_ru || p.status) + "») — таймер срока не применяется."));
+    }
     card.appendChild(ttlRow);
 
     if (p.metrics_stale) {

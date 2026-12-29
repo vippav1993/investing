@@ -333,3 +333,49 @@ def test_allow_during_window_flag_and_clean_json_stdout(
     assert called["load"] == 1
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is True and out["dataset_source_info"]["source"].startswith("MOEX ISS")
+
+
+def test_lab_command_examples_use_only_real_cli_flags() -> None:
+    import ast
+
+    import scripts.run_trio_backtest as bt_mod
+
+    src = (ROOT / "src" / "moex_agent" / "analytics" / "quant_service.py").read_text(
+        encoding="utf-8"
+    )
+    tree = ast.parse(src)
+    examples = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values, strict=True):
+                if (
+                    isinstance(k, ast.Constant)
+                    and k.value == "run_command_examples"
+                    and isinstance(v, ast.List)
+                ):
+                    examples = [ast.literal_eval(el) for el in v.elts]
+    assert examples and len(examples) >= 1
+    real_flags = {
+        "--strategy-id",
+        "--source",
+        "--from",
+        "--to",
+        "--iss-months",
+        "--tickers",
+        "--top-n",
+        "--params-json",
+        "--commission-bps",
+        "--slippage-bps",
+        "--risk-per-trade-rub",
+        "--skip-plateau",
+        "--force-new",
+        "--dry-run",
+        "--proposal-ttl-hours",
+        "--output-json",
+        "--allow-during-window",
+    }
+    for cmd in examples:
+        toks = cmd.split()
+        flags = [x for x in toks if x.startswith("--")]
+        assert all(f in real_flags for f in flags), f"Unknown flag in {cmd}: {flags}"
+    assert bt_mod.is_paper_trading_window_msk(datetime(2026, 12, 30, 6, 40, tzinfo=UTC)) is True

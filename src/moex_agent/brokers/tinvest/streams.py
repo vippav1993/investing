@@ -24,6 +24,7 @@ Verified against pinned `third_party/investapi/proto/orders.proto` (commit 3eaf2
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
@@ -43,12 +44,20 @@ from moex_agent.core.enums import OrderSide, OrderStatus
 from moex_agent.core.messages import FillEvent, OrderEvent
 from moex_agent.core.time import ClockPort, SystemClock, ensure_utc
 from moex_agent.execution.ledger_store import (
+    LedgerStoreError,
     PostgresLedgerStore,
     deterministic_cash_entry_id,
 )
 from moex_agent.execution.wal_store import PostgresWalStore, WalStoreError
-from moex_agent.oms.state_machine import can_transition, is_terminal
+from moex_agent.oms.state_machine import (
+    InvalidOrderTransitionError,
+    OverfillError,
+    can_transition,
+    is_terminal,
+)
 from moex_agent.oms.wal import WAL_SYNCHRONOUS_COMMIT_SQL
+
+logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
@@ -217,6 +226,7 @@ class PostgresOrderStreamIngestor:
             "fills_recorded": 0,
             "seq_gate_rejected": 0,
             "trade_ids_recorded_count": 0,
+            "fill_ingest_errors_skipped": 0,
         }
         # Buffer TradesStream fills that arrive before exchange order_id is bound to an internal
         # order (pre-ACK race): never guess order and never drop broker trades. Flushed once a
@@ -442,7 +452,14 @@ class PostgresOrderStreamIngestor:
                 stream_id=source,
                 trace_id=deterministic_uuid("oms", f"fill-trace:{tr.trade_id}").hex,
             )
-            res = await self.ledger_store.record_fill(fill, lot_size=ls)
+            try:
+                res = await self.ledger_store.record_fill(fill, lot_size=ls)
+            except (LedgerStoreError, InvalidOrderTransitionError, OverfillError) as exc:
+                self.stats["fill_ingest_errors_skipped"] += 1
+                logger.warning(
+                    "stream fill skipped (%s); continuing to commission delta", type(exc).__name__
+                )
+                continue
             if res.duplicate:
                 fills_dup += 1
                 self.stats["duplicate_fills_skipped"] += 1
@@ -686,6 +703,21 @@ class PostgresOrderStreamIngestor:
                 return added, (new_current_ex if decision.id_kind == "EXCHANGE" else cur_ex)
 
         return await self._run_sync(_q)
+
+    async def post_commission_delta_for_order(
+        self,
+        *,
+        order_account: str,
+        order_uuid: UUID,
+        reported_total: Decimal,
+        effective_ts: datetime,
+    ) -> Decimal:
+        return await self._post_commission_delta(
+            order_account=order_account,
+            order_uuid=order_uuid,
+            reported_total=reported_total,
+            effective_ts=effective_ts,
+        )
 
     async def _post_commission_delta(
         self,

@@ -561,7 +561,7 @@ async def _run() -> dict[str, Any]:
                 user_id=user_id,
                 chat_id=chat_id,
                 send_card_fn=bot_client.send_card,
-                ttl_seconds=60,
+                ttl_seconds=180,
             )
             upd = {
                 "update_id": 1,
@@ -914,8 +914,41 @@ def _summary_text_ru(res: dict[str, Any]) -> str:
         + "\n"
         + f"Уборка тестового счёта: открытых ордеров {cl.get('open_orders_after')}, позиций {cl.get('nonzero_positions_after')}, счёт закрыт: {cl.get('closed_sandbox_account')}.\n"
         + f"Цепочка аудита БД проверена: {res.get('audit_chain_verified')} (строк {res.get('audit_rows_checked')}).\n"
-        + "Рабочий контур 3 стратегий на своих 3 счетах эта проверка не трогала; будущие карточки сигналов вы подтверждаете своим нажатием в течение 60 сек."
+        + "Рабочий контур 3 стратегий на своих 3 счетах эта проверка не трогала; будущие карточки сигналов вы подтверждаете своим нажатием в течение 180 сек."
     )
+
+
+async def _send_summary_telegram(res: dict[str, Any]) -> dict[str, Any]:
+    dotenv = Path("/opt/investing/.env")
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip() or read_env_or_dotenv(
+        "TELEGRAM_BOT_TOKEN", dotenv_path=dotenv
+    )
+    chats_raw = os.environ.get("TELEGRAM_L2_ALLOWED_CHAT_IDS", "").strip() or read_env_or_dotenv(
+        "TELEGRAM_L2_ALLOWED_CHAT_IDS", dotenv_path=dotenv
+    )
+    if not token or not chats_raw:
+        return {
+            "attempted": False,
+            "sent_count": 0,
+            "reason": "missing_token_or_chats_in_env_and_dotenv",
+        }
+    c = TelegramBotApiClient(bot_token=SecretStr(token))
+    sent = 0
+    errors: list[str] = []
+    try:
+        for cid_s in chats_raw.split(","):
+            cid_s = cid_s.strip()
+            if not cid_s:
+                continue
+            try:
+                await c.send_message(int(cid_s), _summary_text_ru(res))
+                sent += 1
+            except Exception as exc:
+                msg = str(exc).replace(token, "***")[:200]
+                errors.append(f"{type(exc).__name__}: {msg}")
+    finally:
+        await c.aclose()
+    return {"attempted": True, "sent_count": sent, "errors": errors}
 
 
 def main() -> int:
@@ -925,26 +958,22 @@ def main() -> int:
         tok = os.environ.get("TINVEST_SANDBOX_TOKEN", "")
         msg = str(exc).replace(tok, "***")[:400] if tok else str(exc)[:400]
         res = {"ok": False, "error_type": type(exc).__name__, "error": msg}
-    print(json.dumps(res, ensure_ascii=False, default=str), flush=True)
 
     if not res.get("skipped"):
+        try:
+            tg_info = asyncio.run(_send_summary_telegram(res))
+        except Exception as exc:
+            tok = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+            msg = str(exc).replace(tok, "***")[:200] if tok else str(exc)[:200]
+            tg_info = {
+                "attempted": True,
+                "sent_count": 0,
+                "errors": [f"{type(exc).__name__}: {msg}"],
+            }
+            print(f"telegram notify error: {tg_info['errors']}", file=sys.stderr, flush=True)
+        res["telegram_notify"] = tg_info
 
-        async def _send() -> None:
-            token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-            chats_raw = os.environ.get("TELEGRAM_L2_ALLOWED_CHAT_IDS", "").strip()
-            if not token or not chats_raw:
-                return
-            c = TelegramBotApiClient(bot_token=SecretStr(token))
-            try:
-                for cid_s in chats_raw.split(","):
-                    cid_s = cid_s.strip()
-                    if cid_s:
-                        await c.send_message(int(cid_s), _summary_text_ru(res))
-            finally:
-                await c.aclose()
-
-        with contextlib.suppress(Exception):
-            asyncio.run(_send())
+    print(json.dumps(res, ensure_ascii=False, default=str), flush=True)
     return 0 if res.get("ok") or res.get("skipped") else 1
 
 

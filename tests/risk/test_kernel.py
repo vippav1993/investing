@@ -224,3 +224,75 @@ def test_short_and_benchmark_guards() -> None:
             asset_type=AssetType.EQUITY,
             position_lots=0,
         )
+
+
+def test_close_never_blocked_by_dirty_reconcile_halt_or_off_main_session() -> None:
+    kernel = RiskKernel(default_risk_limits())
+    ks = apply_kill_switch_trigger(
+        KillSwitchSnapshot.initial_normal(T0),
+        trigger_code="TECH_RECONCILE_MISMATCH",
+        occurred_at=T0 - timedelta(minutes=30),
+    )
+
+    # Long close during dirty reconcile + HALT_NEW + evening session + wide spread -> approved SELL CLOSE
+    flat_long = make_signal(
+        Direction.FLAT,
+        ref_price=Decimal("120"),
+        max_entry_price=None,
+        min_entry_price=None,
+    )
+    ctx_long_close = context(
+        portfolio=portfolio(
+            positions_lots={"uid-1": 10},
+            reconcile_clean=False,
+            kill_switch=ks,
+        ),
+        quote=quote(
+            session_profile="evening",
+            bid_price=Decimal("95"),
+            ask_price=Decimal("99"),
+        ),
+    )
+    d_long = kernel.check_pre_trade(flat_long, ctx_long_close)
+    assert d_long.approved and d_long.position_effect == PositionEffect.CLOSE
+    assert d_long.limit_price is not None and d_long.qty_lots == 10
+
+    # Short cover close (position_lots=-10, direction FLAT -> BUY CLOSE) during dirty reconcile
+    d_short_cover = kernel.check_pre_trade(
+        flat_long,
+        context(
+            portfolio=portfolio(
+                positions_lots={"uid-1": -10},
+                reconcile_clean=False,
+                kill_switch=ks,
+            ),
+            quote=quote(session_profile="evening"),
+        ),
+    )
+    assert d_short_cover.approved and d_short_cover.position_effect == PositionEffect.CLOSE
+    assert d_short_cover.qty_lots == 10
+
+    # OPEN is still blocked by dirty reconcile and non-main session (policy preserved for entries)
+    d_open_dirty = kernel.check_pre_trade(
+        make_signal(Direction.LONG),
+        context(portfolio=portfolio(reconcile_clean=False)),
+    )
+    assert not d_open_dirty.approved and "RECONCILE_NOT_READY" in d_open_dirty.rule_codes
+    d_open_evening = kernel.check_pre_trade(
+        make_signal(Direction.LONG),
+        context(quote=quote(session_profile="evening")),
+    )
+    assert not d_open_evening.approved and "SESSION_NOT_ENABLED" in d_open_evening.rule_codes
+
+    # CLOSE still refuses genuinely broken market data (stale quote or non-normal trading status)
+    d_stale_close = kernel.check_pre_trade(
+        flat_long,
+        context(
+            portfolio=portfolio(positions_lots={"uid-1": 10}, reconcile_clean=False),
+            quote=quote(
+                session_profile="evening",
+                mono_ns=1_000_000_000,
+            ),
+        ),
+    )
+    assert not d_stale_close.approved and "QUOTE_STALE" in d_stale_close.rule_codes

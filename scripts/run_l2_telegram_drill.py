@@ -9,7 +9,7 @@ What happens step by step:
 1. Pre-flight checks BEFORE any order: TRADING_ENV != live; endpoint in SANDBOX_GRPC_ENDPOINTS;
    prod_token_in_agent_env absent (check_startup_barriers); bot token + whitelist present;
    Telegram getMe (prints bot username, NEVER token); sandbox account exists and is sandbox account;
-   DB alembic_version == 0001_phase0_schema.
+   DB alembic_version == 0002_l2_ttl_180.
 2. Computes a non-crossing far limit BUY (default best_bid - 5 ticks, within limit_down) for 1 lot
    of SBER (or --ticker / --qty-lots / --limit-price), persists real Signal + approved L2 RiskDecision.
 3. Issues REAL single-use L2 card via TelegramL2Service.issue_and_send (TTL 60 s) to whitelisted
@@ -105,7 +105,7 @@ SANDBOX_SERVICE = "tinkoff.public.invest.api.contract.v1.SandboxService"
 INSTRUMENTS_SERVICE = "tinkoff.public.invest.api.contract.v1.InstrumentsService"
 MARKETDATA_SERVICE = "tinkoff.public.invest.api.contract.v1.MarketDataService"
 DEFAULT_ENDPOINT = "sandbox-invest-public-api.tbank.ru:443"
-EXPECTED_REVISION = "0001_phase0_schema"
+EXPECTED_REVISION = "0002_l2_ttl_180"
 NUC_CRT = ROOT / "infra" / "certs" / "russian-trusted-root-ca.crt"
 
 

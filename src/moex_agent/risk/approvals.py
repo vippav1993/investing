@@ -72,7 +72,7 @@ def validate_approval_grant(
     expected_chat_id: int,
     expected_order_hash: str,
     now: datetime,
-    max_ttl_seconds: int = 60,
+    max_ttl_seconds: int = 180,
 ) -> None:
     if grant.user_id != expected_user_id:
         raise ApprovalValidationError("TG_USER_NOT_WHITELISTED", "user_id not in whitelist")
@@ -102,7 +102,7 @@ WHERE nonce = %(nonce)s
   AND order_hash = %(order_hash)s
   AND used_at IS NULL
   AND expires_at > %(now)s
-  AND (expires_at - created_at) <= interval '60 seconds'
+  AND (expires_at - created_at) <= interval '180 seconds'
 RETURNING nonce
 """
 

@@ -38,13 +38,14 @@ from moex_agent.brokers.tinvest.broker_contour import (
     t_plus_1_settlement_date,
 )
 from moex_agent.brokers.tinvest.execution import TInvestSandboxExecutionAdapter
-from moex_agent.brokers.tinvest.gen import common_pb2, instruments_pb2
+from moex_agent.brokers.tinvest.gen import common_pb2, instruments_pb2, orders_pb2
 from moex_agent.brokers.tinvest.marketdata import TInvestMarketData
 from moex_agent.brokers.tinvest.order_recovery import TInvestOrderRecovery
 from moex_agent.brokers.tinvest.read_client import TInvestSandboxBrokerClient
 from moex_agent.brokers.tinvest.streams import PostgresOrderStreamIngestor
 from moex_agent.brokers.tinvest.transport import (
     GrpcAioTransport,
+    money_value_to_decimal,
     quotation_to_decimal,
 )
 from moex_agent.core.enums import AssetType, AutonomyLevel
@@ -469,7 +470,12 @@ class TrioOrchestrator:
         step_delay_seconds: float = 0.2,
         order_ttl_seconds: float = 45.0,
         cancel_open_orders_on_start: bool = True,
+        health_snapshot_interval_seconds: float = 8.0,
     ) -> None:
+        if health_snapshot_interval_seconds <= 0:
+            raise ValueError("health_snapshot_interval_seconds must be > 0")
+        self.health_snapshot_interval_seconds = health_snapshot_interval_seconds
+        self._commission_sync_posted_total = 0
         self.engine = engine
         self.transport = transport
         self.accounts_config = accounts_config
@@ -881,7 +887,7 @@ class TrioOrchestrator:
                     rate_limiter=L2CardRateLimiter(
                         max_per_strategy=1, max_global=3, window_seconds=60.0
                     ),
-                    ttl_seconds=60,
+                    ttl_seconds=180,
                 )
                 self._outbox_relay = OutboxRelay(
                     self.engine, topics=[DECISION_OUTBOX_TOPIC], max_queue_size=512
@@ -996,16 +1002,89 @@ class TrioOrchestrator:
                 logger.warning("short flags refresh failed (%s)", type(exc).__name__)
 
     async def _health_loop(self, stop_event: asyncio.Event) -> None:
+        rr_idx = 0
         while not stop_event.is_set():
             now = ensure_utc(self.clock.now())
-            for rt in self.slots:
+            if self.slots:
+                rt = self.slots[rr_idx % len(self.slots)]
+                rr_idx += 1
                 try:
                     snap = await asyncio.to_thread(rt.svc.build_health_snapshot)
                     await publish_health_snapshot(self.engine, snap, occurred_at=now)
                 except Exception as exc:
                     logger.debug("health snapshot publish skipped: %s", type(exc).__name__)
             with suppress(TimeoutError):
-                await asyncio.wait_for(stop_event.wait(), timeout=3.0)
+                await asyncio.wait_for(
+                    stop_event.wait(), timeout=self.health_snapshot_interval_seconds
+                )
+
+    def _recent_filled_orders_sync(self, account_id: str) -> list[tuple[Any, str, Any]]:
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT o.order_uuid, o.current_exchange_order_id,"
+                    " COALESCE(MAX(f.trade_ts), o.updated_at) AS eff_ts"
+                    " FROM orders o LEFT JOIN fills f ON f.order_uuid = o.order_uuid"
+                    " WHERE o.account_id = :acc AND o.filled_qty_lots > 0"
+                    " AND o.current_exchange_order_id IS NOT NULL"
+                    " AND o.updated_at >= now() - interval '7 days'"
+                    " GROUP BY o.order_uuid, o.current_exchange_order_id, o.updated_at"
+                    " ORDER BY o.updated_at DESC LIMIT 200"
+                ),
+                {"acc": account_id},
+            ).fetchall()
+        out: list[tuple[Any, str, Any]] = []
+        for r in rows:
+            eff_ts = ensure_utc(r[2]) if r[2] is not None else ensure_utc(self.clock.now())
+            out.append((r[0], str(r[1]), eff_ts))
+        return out
+
+    async def _commission_sync_once(self) -> int:
+        posted_count = 0
+        for rt in self.slots:
+            rows = await asyncio.to_thread(self._recent_filled_orders_sync, rt.binding.account_id)
+            for order_uuid, exchange_order_id, eff_ts in rows:
+                try:
+                    st = await self.transport.unary(
+                        service="tinkoff.public.invest.api.contract.v1.SandboxService",
+                        method="GetSandboxOrderState",
+                        request=orders_pb2.GetOrderStateRequest(
+                            account_id=rt.binding.account_id,
+                            order_id=exchange_order_id,
+                            order_id_type=orders_pb2.ORDER_ID_TYPE_EXCHANGE,
+                        ),
+                        response_type=orders_pb2.OrderState,
+                        timeout_s=5.0,
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "commission sync GetSandboxOrderState failed (%s)", type(exc).__name__
+                    )
+                    continue
+                if not st.HasField("executed_commission"):
+                    continue
+                comm = money_value_to_decimal(st.executed_commission)
+                if comm <= 0:
+                    continue
+                delta = await rt.ingestor.post_commission_delta_for_order(
+                    order_account=rt.binding.account_id,
+                    order_uuid=order_uuid,
+                    reported_total=comm,
+                    effective_ts=eff_ts,
+                )
+                if delta > 0:
+                    posted_count += 1
+                    self._commission_sync_posted_total += 1
+        return posted_count
+
+    async def _commission_sync_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                await self._commission_sync_once()
+            except Exception as exc:
+                logger.warning("commission sync pass skipped (%s)", type(exc).__name__)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=60.0)
 
     async def _supervised(
         self,
@@ -1103,6 +1182,7 @@ class TrioOrchestrator:
             spawn(partial(self._quote_pump_loop, internal_stop, uids), "quote-pump")
             spawn(partial(self._short_refresh_loop, internal_stop), "short-refresh")
             spawn(partial(self._health_loop, internal_stop), "health-loop")
+            spawn(partial(self._commission_sync_loop, internal_stop), "commission-sync")
 
             if self._tg_poller is not None:
                 spawn(

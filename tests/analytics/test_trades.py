@@ -277,9 +277,9 @@ def test_builder_fails_closed_on_missing_params_oversell_and_duplicates() -> Non
         build_logical_trades([_fill(currency="USD")], {}, as_of=AS_OF)
     assert e3.value.code == "FX_CONVERSION_REQUIRED"
 
-    with pytest.raises(RegistryDataError) as e4:
-        build_logical_trades([_fill(side="SELL")], {}, as_of=AS_OF)
-    assert e4.value.code == "OVERSELL_OR_SHORT_UNSUPPORTED"
+    short_open = build_logical_trades([_fill(side="SELL", qty=2)], {}, as_of=AS_OF)
+    assert len(short_open) == 1 and short_open[0].direction == "SHORT"
+    assert short_open[0].status == "OPEN" and short_open[0].open_lots == -2
 
     b = _fill(qty=1, seq=1)
     with pytest.raises(RegistryDataError) as e5:
@@ -289,6 +289,15 @@ def test_builder_fails_closed_on_missing_params_oversell_and_duplicates() -> Non
             as_of=AS_OF,
         )
     assert e5.value.code == "OVERSELL_OR_SHORT_UNSUPPORTED"
+
+    s1 = _fill(side="SELL", qty=1, seq=10)
+    with pytest.raises(RegistryDataError) as e5b:
+        build_logical_trades(
+            [s1, _fill(side="BUY", qty=2, ts=T0 + timedelta(seconds=1), seq=11)],
+            {},
+            as_of=AS_OF,
+        )
+    assert e5b.value.code == "OVERSELL_OR_SHORT_UNSUPPORTED"
 
     with pytest.raises(RegistryDataError) as e6:
         build_logical_trades([b, b], {}, as_of=AS_OF)
@@ -357,3 +366,86 @@ def test_fill_and_mark_records_normalize_iso_strings_to_utc() -> None:
         MarkRecord.model_validate(
             {"instrument_uid": "uid-a", "price": "115.5", "mark_ts": "2026-12-20T13:05:00"}
         )
+
+
+def test_short_fifo_partial_cover_close_realized_and_unrealized_pnl() -> None:
+    from moex_agent.analytics.trades import MarkRecord
+
+    # Short 10 lots (lot=10 -> 100 shares) @ 50 with fee 10; cover 4 @ 48 with fee 4; price mark 47
+    s1 = _fill(side="SELL", qty=10, price="50", fee="10", ts=T0, seq=1)
+    b1 = _fill(side="BUY", qty=4, price="48", fee="4", ts=T0 + timedelta(minutes=1), seq=2)
+    mark = MarkRecord(
+        instrument_uid="uid-a", price=Decimal("47"), mark_ts=T0 + timedelta(minutes=2)
+    )
+    trades = build_logical_trades([b1, s1], {"uid-a": mark}, as_of=AS_OF)
+    assert len(trades) == 1
+    t = trades[0]
+    assert t.direction == "SHORT" and t.status == "OPEN"
+    assert t.open_lots == -6 and t.open_shares == -60
+    assert t.opened_lots == 10 and t.opened_shares == 100 and t.closed_sell_lots == 4
+    assert t.entry_principal_rub == Decimal("5000") and t.exit_principal_rub == Decimal("1920")
+    assert t.entry_vwap == Decimal("50") and t.exit_vwap == Decimal("48")
+    # Gross on 40 covered shares = (50-48)*40 = 80; entry fee used = 4, exit fee = 4 -> net 72
+    assert t.gross_realized_pnl_rub == Decimal("80")
+    assert t.realized_costs_rub == Decimal("8") and t.commission_rub == Decimal("14")
+    assert t.open_entry_fees_rub == Decimal("6")
+    assert t.realized_pnl_rub == Decimal("72") and t.net_pnl_rub == Decimal("72")
+    # Signed market value is negative liability: -60 * 47 = -2820
+    assert t.mark_value_rub == Decimal("-2820")
+    # Remaining 60 shares short at 50 vs mark 47 -> +180 minus open entry fees 6 = 174
+    assert t.unrealized_pnl_rub == Decimal("174")
+    # Cash ledger identity: open cost signed expected_cash matches principal + fees flow
+    expected_cash_short = t.realized_pnl_rub + t.open_cost_principal_rub - t.open_entry_fees_rub
+    assert expected_cash_short == Decimal("72") + Decimal("3000") - Decimal("6")
+
+    # Full cover at 51 -> loss on remaining 6 lots: entry 50, cover 51 => -6*10*1 = -60 gross
+    b2 = _fill(side="BUY", qty=6, price="51", fee="6", ts=T0 + timedelta(minutes=2), seq=3)
+    closed = build_logical_trades([s1, b1, b2], {}, as_of=AS_OF)
+    assert len(closed) == 1 and closed[0].status == "CLOSED"
+    tc = closed[0]
+    assert tc.direction == "SHORT" and tc.open_lots == 0 and tc.open_shares == 0
+    assert tc.gross_realized_pnl_rub == Decimal("20")  # +80 - 60
+    # Exact: gross total 20, all fees = 10+4+6 = 20 -> net = 0, return_bps = 0
+    assert tc.commission_rub == Decimal("20")
+    assert tc.realized_costs_rub == Decimal("20") and tc.open_entry_fees_rub == Decimal("0")
+    assert tc.net_pnl_rub == Decimal("0") and tc.return_bps == Decimal("0")
+
+
+def test_long_then_short_sequence_produces_two_cycles() -> None:
+    f1 = _fill(side="BUY", qty=2, price="100", fee="2", ts=T0, seq=1)
+    f2 = _fill(side="SELL", qty=2, price="105", fee="2", ts=T0 + timedelta(seconds=10), seq=2)
+    f3 = _fill(side="SELL", qty=3, price="103", fee="3", ts=T0 + timedelta(seconds=20), seq=3)
+    trades = build_logical_trades([f1, f2, f3], {}, as_of=AS_OF)
+    assert len(trades) == 2
+    assert (
+        trades[0].direction == "LONG"
+        and trades[0].status == "CLOSED"
+        and trades[0].net_pnl_rub == Decimal("96")
+    )
+    assert (
+        trades[1].direction == "SHORT" and trades[1].status == "OPEN" and trades[1].open_lots == -3
+    )
+    assert trades[0].cycle_id != trades[1].cycle_id
+
+
+def test_allocate_order_commissions_exact_sum_and_single_fill() -> None:
+    from moex_agent.analytics.trades import allocate_order_commissions_to_fills
+
+    ou_single = uuid4()
+    ou_multi = uuid4()
+    f1 = _fill(qty=120, price="41.515", ts=T0, seq=1).model_copy(update={"order_uuid": ou_single})
+    m1 = _fill(qty=3, price="100", ts=T0 + timedelta(seconds=1), seq=2).model_copy(
+        update={"order_uuid": ou_multi}
+    )
+    m2 = _fill(qty=5, price="100", ts=T0 + timedelta(seconds=2), seq=3).model_copy(
+        update={"order_uuid": ou_multi}
+    )
+    m3 = _fill(qty=7, price="100", ts=T0 + timedelta(seconds=3), seq=4).model_copy(
+        update={"order_uuid": ou_multi}
+    )
+
+    fees = {ou_single: Decimal("24.909"), ou_multi: Decimal("13.333")}
+    out = allocate_order_commissions_to_fills([f1, m1, m2, m3], fees)
+    assert out[0].commission_rub == Decimal("24.909")
+    assert sum((x.commission_rub for x in out[1:]), Decimal("0")) == Decimal("13.333")
+    assert all(x.commission_rub >= 0 for x in out)

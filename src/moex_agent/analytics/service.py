@@ -75,7 +75,9 @@ from moex_agent.analytics.trades import (
     LogicalTrade,
     MarkRecord,
     RegistryDataError,
+    allocate_order_commissions_to_fills,
     build_logical_trades,
+    order_stream_commission_note,
     seconds_between,
     summarize_trades,
 )
@@ -1934,6 +1936,25 @@ class PostgresAnalyticsService:
                 text(_FILLS_FOR_ACCOUNT_SQL), {"account_id": account_id}
             ).mappings()
         ]
+        order_uuids = sorted({f.order_uuid for f in fills}, key=str)
+        order_level_fees: dict[UUID, Decimal] = {}
+        if order_uuids:
+            note_to_order: dict[str, UUID] = {
+                order_stream_commission_note(u): u for u in order_uuids
+            }
+            fee_rows = conn.execute(
+                text(
+                    "SELECT note, COALESCE(SUM(-amount_rub), 0) AS fee_total FROM cash_ledger"
+                    " WHERE account_id = :account_id AND entry_type = 'COMMISSION'"
+                    " AND ref_fill_id IS NULL AND note IN :notes GROUP BY note"
+                ).bindparams(bindparam("notes", expanding=True)),
+                {"account_id": account_id, "notes": list(note_to_order)},
+            ).mappings()
+            for fr in fee_rows:
+                ou = note_to_order.get(str(fr["note"]))
+                if ou is not None:
+                    order_level_fees[ou] = _as_decimal(fr["fee_total"])
+            fills = allocate_order_commissions_to_fills(fills, order_level_fees)
         pl_rows = conn.execute(
             text(_POSITION_LEDGER_CHECK_SQL), {"account_id": account_id}
         ).mappings()
@@ -2161,13 +2182,19 @@ class PostgresAnalyticsService:
                     .mappings()
                     .all()
                 )
+                comm_notes = [order_stream_commission_note(u) for u in trade.order_uuids]
                 cash_rows = (
                     conn.execute(
                         text(
                             "SELECT * FROM cash_ledger WHERE ref_fill_id IN :fill_ids"
+                            " OR (entry_type = 'COMMISSION' AND ref_fill_id IS NULL"
+                            " AND note IN :comm_notes)"
                             " ORDER BY ingest_seq ASC"
-                        ).bindparams(bindparam("fill_ids", expanding=True)),
-                        {"fill_ids": fill_ids},
+                        ).bindparams(
+                            bindparam("fill_ids", expanding=True),
+                            bindparam("comm_notes", expanding=True),
+                        ),
+                        {"fill_ids": fill_ids, "comm_notes": comm_notes},
                     )
                     .mappings()
                     .all()
@@ -2181,9 +2208,14 @@ class PostgresAnalyticsService:
                 cash_net += _as_decimal(row["amount_rub"])
             else:
                 other_cash_rows += 1
-        expected_cash = (
-            trade.realized_pnl_rub - trade.open_cost_principal_rub - trade.open_entry_fees_rub
-        )
+        if trade.direction == "SHORT":
+            expected_cash = (
+                trade.realized_pnl_rub + trade.open_cost_principal_rub - trade.open_entry_fees_rub
+            )
+        else:
+            expected_cash = (
+                trade.realized_pnl_rub - trade.open_cost_principal_rub - trade.open_entry_fees_rub
+            )
         pl_net_lots = sum(int(r["qty_lots_delta"]) for r in pl_rows)
         expected_open_lots = trade.open_lots if trade.status == "OPEN" else 0
         reconciles = (

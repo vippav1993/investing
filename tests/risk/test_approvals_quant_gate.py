@@ -109,7 +109,12 @@ def test_approval_grant_validations() -> None:
         g.model_copy(update={"used_at": T0 + timedelta(seconds=5)}), "APPROVAL_ALREADY_USED"
     )
     _expect_code(
-        g.model_copy(update={"expires_at": T0 + timedelta(seconds=61)}), "APPROVAL_TTL_INVALID"
+        g.model_copy(update={"expires_at": T0 + timedelta(seconds=181)}),
+        "APPROVAL_TTL_INVALID",
+    )
+    _check(
+        g.model_copy(update={"expires_at": T0 + timedelta(seconds=180)}),
+        now=T0 + timedelta(seconds=179),
     )
     _expect_code(g.model_copy(update={"expires_at": T0}), "APPROVAL_TTL_INVALID")
     _expect_code(g, "APPROVAL_EXPIRED", now=g.expires_at)

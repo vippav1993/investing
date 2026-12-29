@@ -222,6 +222,55 @@ ON CONFLICT (incident_id) DO NOTHING
                             "trace_id": finding.trace_id,
                         },
                     )
+            current_ids = [f.incident_id for f in result.findings]
+            resolve_params: dict[str, Any] = {
+                "now": result.detected_at,
+                "acc": result.account_id,
+                "actor": actor,
+                "note": "auto_resolved_condition_cleared_in_current_reconcile",
+                "ids": current_ids,
+            }
+            with conn.cursor() as cur:
+                if current_ids:
+                    cur.execute(
+                        """
+UPDATE reconcile_incidents
+SET status = 'RESOLVED', resolved_at = %(now)s, resolved_by = %(actor)s,
+    resolution_note = %(note)s
+WHERE account_id = %(acc)s AND status <> 'RESOLVED'
+  AND NOT (incident_id = ANY(%(ids)s))
+""",
+                        resolve_params,
+                    )
+                else:
+                    cur.execute(
+                        """
+UPDATE reconcile_incidents
+SET status = 'RESOLVED', resolved_at = %(now)s, resolved_by = %(actor)s,
+    resolution_note = %(note)s
+WHERE account_id = %(acc)s AND status <> 'RESOLVED'
+""",
+                        resolve_params,
+                    )
+                resolved_count = int(cur.rowcount)
+            if resolved_count > 0:
+                self.audit_writer.append(
+                    conn,
+                    event_type="reconcile_incidents_auto_resolved",
+                    actor=actor,
+                    trace_id=(
+                        result.findings[0].trace_id
+                        if result.findings
+                        else f"reconcile-auto-res-{int(result.detected_at.timestamp())}"
+                    ),
+                    payload={
+                        "account_id": result.account_id,
+                        "resolved_count": resolved_count,
+                        "still_open_incident_ids": [str(i) for i in current_ids],
+                    },
+                    occurred_at=result.detected_at,
+                )
+
             with conn.cursor() as cur:
                 cur.execute(
                     """

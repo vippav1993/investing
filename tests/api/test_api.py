@@ -102,7 +102,7 @@ def test_readyz_against_live_postgres_with_restricted_app_role(
         assert r.status_code == 200, r.text
         data = r.json()
         assert data["status"] == "ready"
-        assert data["schema_revision"] == "0001_phase0_schema"
+        assert data["schema_revision"] == "0002_l2_ttl_180"
         assert data["kill_switch_mode"] == "NORMAL"
 
 

@@ -50,7 +50,7 @@ from moex_agent.core.signal import Signal
 
 _ResultT = TypeVar("_ResultT")
 
-EXPECTED_ALEMBIC_REVISION = "0001_phase0_schema"
+EXPECTED_ALEMBIC_REVISION = "0002_l2_ttl_180"
 _STATIC_UI_DIR = Path(__file__).resolve().parent / "static"
 _UI_SECURITY_HEADERS = {
     "Content-Security-Policy": (

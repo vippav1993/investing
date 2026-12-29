@@ -126,12 +126,12 @@ def build_trio_l2_card_handler(
     strategy_to_account: Mapping[str, str],
     recipients: Sequence[tuple[int, int]],
     rate_limiter: L2CardRateLimiter | None = None,
-    ttl_seconds: int = 60,
+    ttl_seconds: int = 180,
 ) -> tuple[Callable[[OutboxMessage], Coroutine[Any, Any, None]], L2DispatchStats, dict[str, int]]:
     if not recipients:
         raise ValueError("at least one L2 recipient is required")
-    if not (1 <= ttl_seconds <= 60):
-        raise ValueError("ttl_seconds must be within 1..60")
+    if not (1 <= ttl_seconds <= 180):
+        raise ValueError("ttl_seconds must be within 1..180")
     acc_by_strategy = dict(strategy_to_account)
     stats = L2DispatchStats()
     extra: dict[str, int] = {

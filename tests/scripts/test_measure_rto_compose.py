@@ -19,7 +19,7 @@ def _baseline() -> Any:
         cash_sum_rub="100000.00",
         position_sum_lots="0",
         kill_switch_mode="NORMAL",
-        alembic_version="0001_phase0_schema",
+        alembic_version="0002_l2_ttl_180",
     )
 
 

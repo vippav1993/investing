@@ -55,7 +55,7 @@ from moex_agent.risk.kernel import InstrumentRiskSpec, RiskKernel  # noqa: E402
 from moex_agent.risk.limits import default_risk_limits, load_risk_limits  # noqa: E402
 from moex_agent.runtime.telegram_l2 import read_env_or_dotenv  # noqa: E402
 
-EXPECTED_REVISION = "0001_phase0_schema"
+EXPECTED_REVISION = "0002_l2_ttl_180"
 
 
 def _resolve_dsn(args: argparse.Namespace) -> str:

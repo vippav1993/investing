@@ -217,3 +217,57 @@ def test_recovery_ready_safe_wait_rto_and_kill_switch_gates() -> None:
 
     coordinator.note_kill_switch(KillSwitchMode.HALT_NEW)
     assert not coordinator.status.can_send_new_orders
+
+
+class RecordingAuditWriter:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict]] = []
+
+    def append(self, conn, event_type, **kw) -> str:  # type: ignore[no-untyped-def]
+        self.events.append((str(event_type), kw))
+        return "b" * 64
+
+
+def test_reconcile_persist_auto_resolves_cleared_incidents_and_audits() -> None:
+    writer = RecordingAuditWriter()
+    service = ReconcileService(default_risk_limits(), audit_writer=writer)  # type: ignore[arg-type]
+    dirty = service.compare(
+        account_id="ACC",
+        internal_positions_lots={},
+        broker_positions_lots={"uid-external": 1},
+        ledger_cash_rub=Decimal(10000),
+        ledger_free_cash_rub=Decimal(9000),
+        broker_cash=broker_cash(),
+        internal_orders=[],
+        broker_orders=[],
+        now=T0,
+    )
+    conn = FakeConn()
+    service.persist(conn, dirty, actor="test")  # type: ignore[arg-type]
+    resolve_calls_dirty = [s for s, _ in conn.executed if "UPDATE reconcile_incidents" in s]
+    assert len(resolve_calls_dirty) == 1
+    params_dirty = next(p for s, p in conn.executed if "UPDATE reconcile_incidents" in s)
+    assert len(params_dirty["ids"]) == len(dirty.findings)
+    assert "NOT (incident_id = ANY(%(ids)s))" in resolve_calls_dirty[0]
+
+    # Clean reconcile -> resolves ALL non-resolved incidents for account (no exclusion clause)
+    conn_clean = FakeConn()
+    clean = service.compare(
+        account_id="ACC",
+        internal_positions_lots={"uid-1": 5},
+        broker_positions_lots={"uid-1": 5},
+        ledger_cash_rub=Decimal("10000"),
+        ledger_free_cash_rub=Decimal("9000"),
+        broker_cash=broker_cash(),
+        internal_orders=[],
+        broker_orders=[],
+        now=T0 + timedelta(minutes=20),
+    )
+    assert clean.is_clean
+    service.persist(conn_clean, clean, actor="test")  # type: ignore[arg-type]
+    clean_sql = "\n".join(s for s, _ in conn_clean.executed if "UPDATE reconcile_incidents" in s)
+    assert "WHERE account_id = %(acc)s AND status <> 'RESOLVED'" in clean_sql
+    assert "NOT (incident_id" not in clean_sql
+    assert "resolved_at" in clean_sql and "resolution_note" in clean_sql
+    types = [t for t, _ in writer.events]
+    assert "reconcile_incidents_auto_resolved" in types and "reconcile_clean" in types

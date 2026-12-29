@@ -194,7 +194,7 @@ def test_all_required_tables_views_and_singleton_exist(sa_tx_conn: Connection) -
     mode = sa_tx_conn.execute(text("SELECT mode FROM kill_switch_state WHERE id = 1")).scalar_one()
     assert mode == "NORMAL"
     rev = sa_tx_conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-    assert rev == "0001_phase0_schema"
+    assert rev == "0002_l2_ttl_180"
 
 
 @pytest.mark.integration
@@ -468,7 +468,7 @@ def test_wal_and_atomic_consume_approval_with_concurrency_race(
                     "oh": _hex64(),
                     "s": sid2,
                     "ca": T0,
-                    "ea": T0 + timedelta(seconds=61),
+                    "ea": T0 + timedelta(seconds=181),
                 },
                 pgcode="23514",
             )
@@ -1044,7 +1044,7 @@ def test_alembic_upgrade_downgrade_on_brand_new_empty_db(
             ).fetchone()
             assert n is not None and n[0] == 33
             v = c.execute("SELECT version_num FROM alembic_version").fetchone()
-            assert v is not None and v[0] == "0001_phase0_schema"
+            assert v is not None and v[0] == "0002_l2_ttl_180"
         command.downgrade(cfg, "base")
         with psycopg.connect(f"{admin_base} dbname={test_db}") as c:
             n0 = c.execute(

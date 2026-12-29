@@ -20,7 +20,7 @@ WHERE nonce = :nonce
   AND used_at IS NULL
   AND expires_at > clock_timestamp()
   AND created_at <= clock_timestamp()
-  AND (expires_at - created_at) <= interval '60 seconds'
+  AND (expires_at - created_at) <= interval '180 seconds'
 RETURNING nonce
 """
 
@@ -34,7 +34,7 @@ WHERE nonce = %(nonce)s
   AND used_at IS NULL
   AND expires_at > clock_timestamp()
   AND created_at <= clock_timestamp()
-  AND (expires_at - created_at) <= interval '60 seconds'
+  AND (expires_at - created_at) <= interval '180 seconds'
 RETURNING nonce
 """
 

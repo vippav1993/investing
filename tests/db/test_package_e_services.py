@@ -357,7 +357,7 @@ def test_telegram_l2_valid_flow_consumes_once_via_real_ems_and_sends_answers(
             chat_id=CHAT_1,
             send_card_fn=_noop_card_sender(),
         )
-        assert issued.expires_at - issued.created_at == timedelta(seconds=60)
+        assert issued.expires_at - issued.created_at == timedelta(seconds=180)
         assert len(issued.callback_data.encode("utf-8")) <= 64
         assert decode_l2_callback(issued.callback_data) == issued.nonce
 
@@ -604,7 +604,7 @@ def test_telegram_issue_and_send_revokes_nonce_on_delivery_failure_and_nonces_db
             await service.issue_approval(card=card, user_id=USER_1, chat_id=-123)
         assert err_cid.value.code == "TG_CHAT_NOT_WHITELISTED"
         with pytest.raises(TelegramL2Error) as err_ttl:
-            await service.issue_approval(card=card, user_id=USER_1, chat_id=CHAT_1, ttl_seconds=61)
+            await service.issue_approval(card=card, user_id=USER_1, chat_id=CHAT_1, ttl_seconds=181)
         assert err_ttl.value.code == "APPROVAL_TTL_INVALID"
 
         async def failing_card_sender(chat_id: int, text_body: str, markup) -> None:

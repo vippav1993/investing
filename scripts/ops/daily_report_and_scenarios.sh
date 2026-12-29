@@ -102,9 +102,7 @@ for AID in $PAPER_REPORT_ACCOUNT_IDS; do
   echo "--- report for account $AID date $REPORT_DAY ---"
   if ! docker compose run --rm --no-deps -T -v "$REPORTS_DIR:/out" app python scripts/generate_paper_report.py --account-id "$AID" --date "$REPORT_DAY" --timezone Europe/Moscow --out-dir /out "${PER_ACCOUNT_TG[@]}" < /dev/null; then
     echo "STEP 2 individual report failed for account $AID" >&2
-    if [ "$TRIO_REPORT_ENABLED" != "1" ]; then
-      RC_ALL=1
-    fi
+    RC_ALL=1
   fi
 done
 

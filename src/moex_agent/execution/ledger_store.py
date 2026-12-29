@@ -15,6 +15,7 @@ from moex_agent.core.enums import CashEntryType, OrderSide, OrderStatus
 from moex_agent.core.messages import CashLedgerEntry, FillEvent
 from moex_agent.oms.state_machine import (
     apply_fill_lots,
+    is_terminal,
     status_for_fill_progression,
     transition,
 )
@@ -126,7 +127,7 @@ FROM orders WHERE order_uuid = :uuid FOR UPDATE
             target_status = status_for_fill_progression(int(order[4]), new_filled)
             new_status = (
                 current_status
-                if current_status == target_status
+                if (is_terminal(current_status) or current_status == target_status)
                 else transition(current_status, target_status)
             )
 

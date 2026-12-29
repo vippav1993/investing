@@ -72,7 +72,7 @@ from moex_agent.runtime.telegram_l2 import (  # noqa: E402
     read_env_or_dotenv,
 )
 
-EXPECTED_REVISION = "0001_phase0_schema"
+EXPECTED_REVISION = "0002_l2_ttl_180"
 
 
 def _t_plus_1_settlement_date(at: datetime) -> date:

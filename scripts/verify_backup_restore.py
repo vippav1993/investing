@@ -5,7 +5,7 @@ Flow:
 2. ``CREATE DATABASE moex_restore_verify_<hex>`` on the same cluster (admin DSN from env).
 3. ``pg_restore --no-owner --exit-on-error`` into that fresh database (schema comes purely from backup).
 4. Verify on the restored DB:
-   - ``alembic_version.version_num == expected_revision`` (0001_phase0_schema);
+   - ``alembic_version.version_num == expected_revision`` (0002_l2_ttl_180);
    - exact row counts of ALL public tables match source;
    - exact SUM(amount_rub) of cash_ledger and SUM(qty_lots_delta) of position_ledger match;
    - full append-only audit hash chain ``verify_audit_chain`` passes on restored rows and
@@ -43,7 +43,7 @@ if str(ROOT / "src") not in sys.path:
 
 from moex_agent.core.audit import verify_audit_chain  # noqa: E402
 
-EXPECTED_ALEMBIC_REVISION = "0001_phase0_schema"
+EXPECTED_ALEMBIC_REVISION = "0002_l2_ttl_180"
 _SAFE_DB_IDENT = re.compile(r"^[a-z0-9_]{1,63}$")
 
 

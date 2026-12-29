@@ -57,7 +57,7 @@ from moex_agent.data.iss_phase1 import (  # noqa: E402
     parse_security_specs,
 )
 
-EXPECTED_REVISION = "0001_phase0_schema"
+EXPECTED_REVISION = "0002_l2_ttl_180"
 DEFAULT_NUC_PEM = ROOT / "infra" / "certs" / "russian-trusted-root-ca.crt"
 INDEX_HISTORY_SERVICE_PATH = "/iss/history/engines/stock/markets/index/securities/MCFTR.json"
 

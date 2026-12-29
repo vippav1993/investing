@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RISK_WARNING_RU = (
     "ВНИМАНИЕ: биржевая торговля связана с риском частичной или полной потери вложенных средств. "
-    "Одобрение L2 действует строго на одну заявку с указанными параметрами и сгорает через 60 секунд. "
+    "Одобрение L2 действует строго на одну заявку с указанными параметрами и сгорает по истечении TTL карточки. "
     "Перед нажатием сверьте инструмент, направление, количество лотов, цену и счёт. "
     "Отменить уже выставленную заявку одним нажатием этого кода нельзя."
 )
@@ -693,7 +693,7 @@ class TelegramL2Service:
         card: L2OrderCard,
         user_id: int,
         chat_id: int,
-        ttl_seconds: int = 60,
+        ttl_seconds: int = 180,
     ) -> IssuedL2Approval:
         return await asyncio.to_thread(self._issue_sync, card, user_id, chat_id, ttl_seconds)
 
@@ -704,8 +704,8 @@ class TelegramL2Service:
             raise TelegramL2Error("TG_USER_NOT_WHITELISTED", "user_id not in whitelist")
         if chat_id not in self._config.allowed_chat_ids:
             raise TelegramL2Error("TG_CHAT_NOT_WHITELISTED", "chat_id not in whitelist")
-        if not (1 <= ttl_seconds <= 60):
-            raise TelegramL2Error("APPROVAL_TTL_INVALID", "ttl_seconds must be within 1..60")
+        if not (1 <= ttl_seconds <= 180):
+            raise TelegramL2Error("APPROVAL_TTL_INVALID", "ttl_seconds must be within 1..180")
         order_hash = card.approval_hash()
         nonce = uuid4()
         with self._engine.begin() as conn:
@@ -777,7 +777,7 @@ class TelegramL2Service:
         user_id: int,
         chat_id: int,
         send_card_fn: CardSendFn,
-        ttl_seconds: int = 60,
+        ttl_seconds: int = 180,
     ) -> IssuedL2Approval:
         issued = await self.issue_approval(
             card=card, user_id=user_id, chat_id=chat_id, ttl_seconds=ttl_seconds
@@ -1034,7 +1034,7 @@ class TelegramL2Service:
             if db_now >= expires_at:
                 return reject(
                     "APPROVAL_EXPIRED",
-                    "Время действия кода (60 сек) истекло. Запросите новую карточку.",
+                    "Время действия кода истекло. Запросите новую карточку.",
                     signal_id,
                 )
             if db_now < created_at:

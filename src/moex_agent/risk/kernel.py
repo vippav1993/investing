@@ -193,7 +193,7 @@ class RiskKernel:
             rules.append("SIGNAL_EXPIRED")
         if signal.data_asof > context.now:
             rules.append("DATA_FROM_FUTURE")
-        if not portfolio.reconcile_clean:
+        if effect == PositionEffect.OPEN and not portfolio.reconcile_clean:
             rules.append("RECONCILE_NOT_READY")
         if abs(portfolio.ntp_offset_ms) > self.limits.ntp_max_offset_ms:
             rules.append("NTP_OFFSET_EXCEEDED")
@@ -210,7 +210,7 @@ class RiskKernel:
             if elapsed < self.limits.signal_cooldown_seconds:
                 rules.append("SIGNAL_COOLDOWN")
 
-        market_code, reference_price = self._market_rule(signal, context, side)
+        market_code, reference_price = self._market_rule(signal, context, side, effect)
         if market_code is not None:
             rules.append(market_code)
         limit_price: Decimal | None = None
@@ -276,16 +276,19 @@ class RiskKernel:
         )
 
     def _market_rule(
-        self, signal: Signal, context: PreTradeContext, side: OrderSide
+        self, signal: Signal, context: PreTradeContext, side: OrderSide, effect: PositionEffect
     ) -> tuple[str | None, Decimal | None]:
         quote = context.quote
+        is_close = effect == PositionEffect.CLOSE
         if quote is None:
             return "QUOTE_MISSING", None
         if quote.instrument_uid != context.instrument.instrument_uid:
             return "QUOTE_INSTRUMENT_MISMATCH", None
         if quote.venue != "EXCHANGE":
             return "DEALER_VENUE_DISABLED", None
-        if quote.session_profile.value != "main":
+        if not is_close and quote.session_profile.value != "main":
+            return "SESSION_NOT_ENABLED", None
+        if quote.session_profile not in self.limits.session_profiles:
             return "SESSION_NOT_ENABLED", None
         if quote.trading_status not in NORMAL_TRADING_STATUSES:
             return "TRADING_STATUS_NOT_NORMAL", None
@@ -295,13 +298,16 @@ class RiskKernel:
             return "QUOTE_BBO_INCOMPLETE", None
         profile = self.limits.session_profiles[quote.session_profile]
         age_ms = max(0, context.monotonic_ns - quote.mono_ns) // 1_000_000
-        if age_ms > profile.max_quote_age_ms:
+        max_age_ms = max(profile.max_quote_age_ms, 5000) if is_close else profile.max_quote_age_ms
+        if age_ms > max_age_ms:
             return "QUOTE_STALE", None
         mid = (quote.bid_price + quote.ask_price) / Decimal("2")
         spread_bps = (quote.ask_price - quote.bid_price) / mid * Decimal("10000")
-        if spread_bps > profile.max_spread_bps:
+        if not is_close and spread_bps > profile.max_spread_bps:
             return "SPREAD_ABOVE_MAX", None
         reference = quote.ask_price if side == OrderSide.BUY else quote.bid_price
+        if is_close:
+            return None, reference
         deviation = abs(reference - signal.ref_price) / signal.ref_price * Decimal("10000")
         if deviation > self.limits.max_price_deviation_bps:
             return "PRICE_DEVIATION_ABOVE_MAX", reference

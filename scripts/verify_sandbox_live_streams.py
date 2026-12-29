@@ -98,7 +98,7 @@ SANDBOX_SERVICE = "tinkoff.public.invest.api.contract.v1.SandboxService"
 INSTRUMENTS_SERVICE = "tinkoff.public.invest.api.contract.v1.InstrumentsService"
 MARKETDATA_SERVICE = "tinkoff.public.invest.api.contract.v1.MarketDataService"
 DEFAULT_ENDPOINT = "sandbox-invest-public-api.tbank.ru:443"
-EXPECTED_REVISION = "0001_phase0_schema"
+EXPECTED_REVISION = "0002_l2_ttl_180"
 
 
 async def _best_bid_ask(transport: GrpcAioTransport, uid: str) -> dict[str, Decimal | None]:

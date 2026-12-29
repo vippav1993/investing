@@ -9,7 +9,7 @@ Safety:
 - Simulated L2 approvals require explicit --allow-simulated-l2 and are recorded in audit_log
   with provenance HISTORICAL_SIMULATED_L2_REPLAY. Without the flag, L2 signals/decisions are
   persisted and orders wait for external human nonce (APPROVED_NO_INTENT in UI).
-- Requires alembic revision 0001_phase0_schema already applied and an account_id with no prior fills.
+- Requires alembic revision 0002_l2_ttl_180 already applied and an account_id with no prior fills.
 - Loads canonical config/risk_limits.yaml when present so (version, sha256) matches other runtime
   writers on a shared DB (risk_limits_versions enforces UNIQUE(kind, version) and UNIQUE(sha256)).
 - Replay matching uses a derived top-of-book quote around bar close when replaying bars; this is
@@ -44,7 +44,7 @@ from moex_agent.execution.paper_session import (
 from moex_agent.risk.kernel import InstrumentRiskSpec
 from moex_agent.risk.limits import RiskLimits, default_risk_limits, load_risk_limits
 
-EXPECTED_REVISION = "0001_phase0_schema"
+EXPECTED_REVISION = "0002_l2_ttl_180"
 ROOT = Path(__file__).resolve().parents[1]
 
 

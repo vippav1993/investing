@@ -85,7 +85,7 @@ from moex_agent.execution.wal_store import PostgresWalStore  # noqa: E402
 from moex_agent.risk.kernel import build_order_intent_submission  # noqa: E402
 from moex_agent.risk.limits import compute_limits_sha256, default_risk_limits  # noqa: E402
 
-EXPECTED_ALEMBIC_REVISION = "0001_phase0_schema"
+EXPECTED_ALEMBIC_REVISION = "0002_l2_ttl_180"
 
 
 class RtoMeasurementError(ValueError):

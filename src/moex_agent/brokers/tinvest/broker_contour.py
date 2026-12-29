@@ -56,7 +56,12 @@ from moex_agent.core.enums import CashEntryType, OrderSide, SessionProfileName
 from moex_agent.core.messages import BarEvent, CashLedgerEntry, OrderIntent, QuoteEvent
 from moex_agent.core.ports import BrokerPort
 from moex_agent.core.time import MSK, ClockPort, SystemClock, ensure_utc
-from moex_agent.execution.ledger_store import PostgresLedgerStore, deterministic_cash_entry_id
+from moex_agent.execution.ledger_store import (
+    LedgerStoreError,
+    PostgresLedgerStore,
+    deterministic_cash_entry_id,
+)
+from moex_agent.oms.state_machine import InvalidOrderTransitionError
 from moex_agent.oms.wal import WAL_SYNCHRONOUS_COMMIT_SQL
 
 logger = logging.getLogger(__name__)
@@ -415,6 +420,14 @@ async def _run_stream_loop(
                 except StreamMapperError as exc:
                     stats.mapper_errors += 1
                     stats.last_error_type = f"{type(exc).__name__}:{exc.code}"
+                except (LedgerStoreError, InvalidOrderTransitionError) as exc:
+                    stats.mapper_errors += 1
+                    stats.last_error_type = type(exc).__name__
+                    logger.warning(
+                        "%s frame domain error (%s); skipping frame without reconnect",
+                        label,
+                        type(exc).__name__,
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:

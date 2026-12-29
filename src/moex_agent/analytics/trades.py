@@ -90,6 +90,7 @@ class LogicalTrade(BaseModel):
     instrument_uid: str
     ticker: str
     class_code: str
+    direction: Literal["LONG", "SHORT"] = "LONG"
     status: Literal["OPEN", "CLOSED"]
     opened_at: datetime
     closed_at: datetime | None = None
@@ -99,10 +100,10 @@ class LogicalTrade(BaseModel):
     lot_sizes: list[int]
     opened_lots: int = Field(ge=0)
     closed_sell_lots: int = Field(ge=0)
-    open_lots: int = Field(ge=0)
+    open_lots: int
     opened_shares: int = Field(ge=0)
     closed_sell_shares: int = Field(ge=0)
-    open_shares: int = Field(ge=0)
+    open_shares: int
     fills_count: int = Field(gt=0)
     entry_vwap: Decimal = Field(gt=0)
     exit_vwap: Decimal | None = Field(default=None, gt=0)
@@ -179,6 +180,7 @@ class _CycleState:
     opened_at: datetime
     last_fill_at: datetime
     first_lot_size: int
+    direction: Literal["LONG", "SHORT"] = "LONG"
     lot_sizes: list[int] = field(default_factory=list)
     lots: list[_OpenLot] = field(default_factory=list)
     open_lots: int = 0
@@ -213,17 +215,23 @@ class _CycleState:
         mark: MarkRecord | None,
         stale_after: timedelta,
     ) -> LogicalTrade:
+        is_short = self.direction == "SHORT"
         closed = self.open_lots == 0
         closed_at = self.last_fill_at if closed else None
         end_ts = closed_at if closed_at is not None else as_of
         open_cost = sum((lot.qty_lots * lot.principal_per_lot for lot in self.lots), Decimal("0"))
         open_fees = sum((lot.remaining_fee_rub for lot in self.lots), Decimal("0"))
-        entry_vwap = self.buy_principal_total / Decimal(self.buy_shares_total)
-        exit_vwap = (
-            self.sell_principal_total / Decimal(self.sell_shares_total)
-            if self.sell_shares_total > 0
-            else None
-        )
+
+        entry_principal = self.sell_principal_total if is_short else self.buy_principal_total
+        exit_principal = self.buy_principal_total if is_short else self.sell_principal_total
+        entry_shares_total = self.sell_shares_total if is_short else self.buy_shares_total
+        exit_shares_total = self.buy_shares_total if is_short else self.sell_shares_total
+        opened_lots = self.sell_lots_total if is_short else self.buy_lots_total
+        exit_lots = self.buy_lots_total if is_short else self.sell_lots_total
+        entry_vwap = entry_principal / Decimal(entry_shares_total)
+        exit_vwap = exit_principal / Decimal(exit_shares_total) if exit_shares_total > 0 else None
+        open_lots_signed = -self.open_lots if is_short else self.open_lots
+        open_shares_signed = -self.open_shares if is_short else self.open_shares
 
         mark_price: Decimal | None = None
         mark_ts: datetime | None = None
@@ -245,8 +253,12 @@ class _CycleState:
             mark_source = mark.mark_source
             mark_age = seconds_between(mark.mark_ts, as_of)
             mark_is_stale = mark.is_stale or mark_age > Decimal(str(stale_after.total_seconds()))
-            mark_value = Decimal(self.open_shares) * mark.price
-            unrealized = mark_value - open_cost - open_fees
+            if is_short:
+                mark_value = -Decimal(self.open_shares) * mark.price
+                unrealized = open_cost - Decimal(self.open_shares) * mark.price - open_fees
+            else:
+                mark_value = Decimal(self.open_shares) * mark.price
+                unrealized = mark_value - open_cost - open_fees
             estimated = True
             unrealized_note = "ESTIMATE_NET_OF_ENTRY_FEES_BEFORE_EXIT_COSTS"
 
@@ -256,6 +268,7 @@ class _CycleState:
             instrument_uid=self.instrument_uid,
             ticker=self.ticker,
             class_code=self.class_code,
+            direction=self.direction,
             status="CLOSED" if closed else "OPEN",
             opened_at=self.opened_at,
             closed_at=closed_at,
@@ -263,17 +276,17 @@ class _CycleState:
             duration_seconds=seconds_between(self.opened_at, end_ts),
             lot_size=self.first_lot_size,
             lot_sizes=list(self.lot_sizes),
-            opened_lots=self.buy_lots_total,
-            closed_sell_lots=self.sell_lots_total,
-            open_lots=self.open_lots,
-            opened_shares=self.buy_shares_total,
-            closed_sell_shares=self.sell_shares_total,
-            open_shares=self.open_shares,
+            opened_lots=opened_lots,
+            closed_sell_lots=exit_lots,
+            open_lots=open_lots_signed,
+            opened_shares=entry_shares_total,
+            closed_sell_shares=exit_shares_total,
+            open_shares=open_shares_signed,
             fills_count=len(self.fill_ids),
             entry_vwap=entry_vwap,
             exit_vwap=exit_vwap,
-            entry_principal_rub=self.buy_principal_total,
-            exit_principal_rub=self.sell_principal_total,
+            entry_principal_rub=entry_principal,
+            exit_principal_rub=exit_principal,
             gross_realized_pnl_rub=self.gross_realized_pnl_rub,
             realized_pnl_rub=self.realized_pnl_rub,
             commission_rub=self.commission_total_rub,
@@ -283,8 +296,8 @@ class _CycleState:
             dividends_rub=Decimal("0"),
             net_pnl_rub=self.realized_pnl_rub,
             return_bps=(
-                self.realized_pnl_rub / self.buy_principal_total * Decimal("10000")
-                if closed and self.buy_principal_total > 0
+                self.realized_pnl_rub / entry_principal * Decimal("10000")
+                if closed and entry_principal > 0
                 else None
             ),
             open_cost_principal_rub=open_cost,
@@ -313,10 +326,38 @@ def _validate_fill_for_fifo(fill: FillRecord) -> int:
     return fill.lot_size
 
 
+def _record_flow_totals(state: _CycleState, fill: FillRecord, lot_size: int) -> Decimal:
+    principal = Decimal(fill.qty_lots * lot_size) * fill.price
+    if fill.side == "BUY":
+        state.buy_lots_total += fill.qty_lots
+        state.buy_shares_total += fill.qty_lots * lot_size
+        state.buy_principal_total += principal
+    else:
+        state.sell_lots_total += fill.qty_lots
+        state.sell_shares_total += fill.qty_lots * lot_size
+        state.sell_principal_total += principal
+    return principal
+
+
+def _append_open_lot(
+    state: _CycleState, fill: FillRecord, lot_size: int, principal: Decimal
+) -> None:
+    state.lots.append(
+        _OpenLot(
+            qty_lots=fill.qty_lots,
+            lot_size=lot_size,
+            principal_per_lot=principal / Decimal(fill.qty_lots),
+            remaining_fee_rub=fill.commission_rub,
+        )
+    )
+    state.open_lots += fill.qty_lots
+    state.open_shares = sum(lot.qty_lots * lot.lot_size for lot in state.lots)
+
+
 def _consume_fifo(state: _CycleState, fill: FillRecord, lot_size: int) -> tuple[Decimal, Decimal]:
     qty = fill.qty_lots
     cost_principal = Decimal("0")
-    buy_fees_used = Decimal("0")
+    open_fees_used = Decimal("0")
     remaining = qty
     lots = state.lots
     while remaining > 0:
@@ -331,24 +372,22 @@ def _consume_fifo(state: _CycleState, fill: FillRecord, lot_size: int) -> tuple[
         else:
             fee_used = lot.remaining_fee_rub * Decimal(consumed) / Decimal(lot.qty_lots)
             lot.remaining_fee_rub -= fee_used
-        buy_fees_used += fee_used
+        open_fees_used += fee_used
         lot.qty_lots -= consumed
         remaining -= consumed
 
     state.open_lots -= qty
     state.open_shares = sum(lot.qty_lots * lot.lot_size for lot in lots)
-    state.sell_lots_total += qty
-    state.sell_shares_total += qty * lot_size
-    proceeds = Decimal(qty * lot_size) * fill.price
-    state.sell_principal_total += proceeds
+    exit_amount = Decimal(qty * lot_size) * fill.price
     state.closed_cost_principal_rub += cost_principal
-    gross = proceeds - cost_principal
-    net = gross - buy_fees_used - fill.commission_rub
+    gross = (
+        exit_amount - cost_principal if state.direction == "LONG" else cost_principal - exit_amount
+    )
+    net = gross - open_fees_used - fill.commission_rub
     state.gross_realized_pnl_rub += gross
     state.realized_pnl_rub += net
-    state.realized_costs_rub += buy_fees_used + fill.commission_rub
-    state.commission_total_rub += fill.commission_rub
-    return cost_principal, buy_fees_used
+    state.realized_costs_rub += open_fees_used + fill.commission_rub
+    return cost_principal, open_fees_used
 
 
 def build_logical_trades(
@@ -358,12 +397,15 @@ def build_logical_trades(
     as_of: datetime,
     mark_stale_after_seconds: int = 3600,
 ) -> list[LogicalTrade]:
-    """Build long-only logical position cycles via FIFO without lot_size defaults.
+    """Build two-sided LONG/SHORT position cycles via FIFO without lot_size defaults.
 
     Fills are sorted by (trade_ts, ingest_seq) per (account_id, instrument_uid) before
-    grouping, so pagination/filtering of the output never changes cycle identity or FIFO.
-    Cycles are complete lifecycles: filters must be applied to the returned trades,
-    never to fills beforehand.
+    grouping. BUY from flat opens a LONG cycle, SELL from flat opens a SHORT cycle; the
+    opposite side closes the open cycle. Over-closing beyond current open lots (position
+    flip inside one fill) fails closed with OVERSELL_OR_SHORT_UNSUPPORTED. For an OPEN
+    cycle `open_lots`/`open_shares` are signed (negative for SHORT); for CLOSED they are 0.
+    `mark_value_rub` is signed position market value so cash_total + sum(mark_value_rub)
+    equals liquidation NAV for both LONG (positive) and SHORT (negative liability).
     """
     if mark_stale_after_seconds <= 0:
         raise ValueError("mark_stale_after_seconds must be > 0")
@@ -385,46 +427,47 @@ def build_logical_trades(
         active: _CycleState | None = None
         for fill in group:
             lot_size = _validate_fill_for_fifo(fill)
-            if fill.side == "BUY":
-                if active is None or active.open_lots == 0:
-                    cycle_id = deterministic_uuid(
-                        "ledger",
-                        f"logical-cycle:{fill.account_id}:{fill.instrument_uid}:{fill.fill_id}",
-                    )
-                    active = _CycleState(
-                        cycle_id=cycle_id,
-                        account_id=fill.account_id,
-                        instrument_uid=fill.instrument_uid,
-                        ticker=fill.ticker,
-                        class_code=fill.class_code,
-                        opened_at=fill.trade_ts,
-                        last_fill_at=fill.trade_ts,
-                        first_lot_size=lot_size,
-                    )
-                principal_per_lot = Decimal(lot_size) * fill.price
-                principal = Decimal(fill.qty_lots) * principal_per_lot
-                active.lots.append(
-                    _OpenLot(
-                        qty_lots=fill.qty_lots,
-                        lot_size=lot_size,
-                        principal_per_lot=principal_per_lot,
-                        remaining_fee_rub=fill.commission_rub,
-                    )
+            if active is None:
+                direction: Literal["LONG", "SHORT"] = "LONG" if fill.side == "BUY" else "SHORT"
+                cycle_id = deterministic_uuid(
+                    "ledger",
+                    f"logical-cycle:{fill.account_id}:{fill.instrument_uid}:{fill.fill_id}",
                 )
-                active.open_lots += fill.qty_lots
-                active.open_shares += fill.qty_lots * lot_size
-                active.buy_lots_total += fill.qty_lots
-                active.buy_shares_total += fill.qty_lots * lot_size
-                active.buy_principal_total += principal
+                active = _CycleState(
+                    cycle_id=cycle_id,
+                    account_id=fill.account_id,
+                    instrument_uid=fill.instrument_uid,
+                    ticker=fill.ticker,
+                    class_code=fill.class_code,
+                    opened_at=fill.trade_ts,
+                    last_fill_at=fill.trade_ts,
+                    first_lot_size=lot_size,
+                    direction=direction,
+                )
+                _record_flow_totals(active, fill, lot_size)
                 active.commission_total_rub += fill.commission_rub
+                principal = Decimal(fill.qty_lots * lot_size) * fill.price
+                _append_open_lot(active, fill, lot_size, principal)
                 active.register_refs(fill)
-            else:
-                if active is None or fill.qty_lots > active.open_lots:
-                    raise RegistryDataError("OVERSELL_OR_SHORT_UNSUPPORTED", fill.trade_id)
-                _consume_fifo(active, fill, lot_size)
-                active.register_refs(fill)
+                continue
 
-            if active is not None and active.open_lots == 0:
+            closing_side = "SELL" if active.direction == "LONG" else "BUY"
+            if fill.side != closing_side:
+                _record_flow_totals(active, fill, lot_size)
+                active.commission_total_rub += fill.commission_rub
+                principal = Decimal(fill.qty_lots * lot_size) * fill.price
+                _append_open_lot(active, fill, lot_size, principal)
+                active.register_refs(fill)
+                continue
+
+            if fill.qty_lots > active.open_lots:
+                raise RegistryDataError("OVERSELL_OR_SHORT_UNSUPPORTED", fill.trade_id)
+            _record_flow_totals(active, fill, lot_size)
+            active.commission_total_rub += fill.commission_rub
+            _consume_fifo(active, fill, lot_size)
+            active.register_refs(fill)
+
+            if active.open_lots == 0:
                 result.append(active.snapshot(as_of=as_of_utc, mark=None, stale_after=stale_after))
                 active = None
 
@@ -433,6 +476,52 @@ def build_logical_trades(
             result.append(active.snapshot(as_of=as_of_utc, mark=mark, stale_after=stale_after))
 
     return result
+
+
+def order_stream_commission_note(order_uuid: UUID) -> str:
+    return f"order_stream_exec_comm:{order_uuid}"
+
+
+def allocate_order_commissions_to_fills(
+    fills: Sequence[FillRecord],
+    order_level_fee_by_order: Mapping[UUID, Decimal],
+) -> list[FillRecord]:
+    """Allocate order-level COMMISSION postings (ref_fill_id NULL) pro-rata to fills.
+
+    Sum of allocated shares per order equals order_level_fee exactly (last fill takes
+    the exact residual), so cash_ledger order-fee sums match FillRecord.commission_rub.
+    """
+    if not order_level_fee_by_order:
+        return list(fills)
+    by_order: dict[UUID, list[FillRecord]] = defaultdict(list)
+    for f in fills:
+        by_order[f.order_uuid].append(f)
+    replacement: dict[UUID, Decimal] = {}
+    for ouuid, group in by_order.items():
+        fee_ord = order_level_fee_by_order.get(ouuid)
+        if fee_ord is None or fee_ord <= 0 or not group:
+            continue
+        total_principal = sum(
+            (Decimal(g.qty_lots * (g.lot_size or 1)) * g.price for g in group), Decimal("0")
+        )
+        allocated = Decimal("0")
+        for idx, g in enumerate(group):
+            own_p = Decimal(g.qty_lots * (g.lot_size or 1)) * g.price
+            if idx == len(group) - 1:
+                share = fee_ord - allocated
+            elif total_principal > 0:
+                share = fee_ord * own_p / total_principal
+                allocated += share
+            else:
+                share = fee_ord / Decimal(len(group))
+                allocated += share
+            replacement[g.fill_id] = g.commission_rub + share
+    return [
+        f.model_copy(update={"commission_rub": replacement[f.fill_id]})
+        if f.fill_id in replacement
+        else f
+        for f in fills
+    ]
 
 
 def summarize_trades(trades: Sequence[LogicalTrade]) -> TradeSummary:

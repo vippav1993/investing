@@ -712,7 +712,7 @@ def test_backup_restore_real_pg_dump_pg_restore_and_cleanup_on_failure(
     # Pop PG_BIN_DIR to prove pg_config.BINDIR auto-discovery works on live server.
     monkeypatch.delenv("PG_BIN_DIR", raising=False)
     res = run_backup_restore_verification(pf_databases["owner_sa_url"], pg_bin_dir=None)
-    assert res.alembic_version == "0001_phase0_schema"
+    assert res.alembic_version == "0002_l2_ttl_180"
     assert res.all_table_row_counts_match and res.public_tables_compared >= 30
     assert res.audit_chain_verified_on_restored and res.audit_log_rows > 0
     assert res.append_only_triggers_present_on_restored > 0

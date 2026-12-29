@@ -594,6 +594,8 @@ gitleaks detect --source . --verbose --redact  # после коммитов: п
 
 ### Автовключение/выключение ВМ без ПК — Yandex Cloud Function + Timer-триггеры (keyless)
 
+**Статус на 29.12.2026 — РАЗВЁРНУТО И ПРОВЕРЕНО В ОБЛАКЕ (`ACTIVE`):** Фаза 1 прошла 7/7 (`phase1_ok: true`, `python312`, ВМ до/после `RUNNING`, таймеров 0). Созданы и проверены через `status` оба триггера: `moex-vm-power-start-0940` (`cron: 40 6 ? * MON-FRI`, `action: start`, `status: ACTIVE`) и `moex-vm-power-stop-2000` (`cron: 0 17 ? * MON-FRI`, `action: stop`, `status: ACTIVE`), оба с `function_tag: $latest` и `service_account_id: aje00ci37560k5jhna7k` (`moex-backup-s3`), `active_from = 2026-12-30` (первое автовыключение `30.12` в `20:00 МСК`).
+
 Включение и выключение выполняется **облачной функцией `moex-vm-power-scheduler`** вне ВМ и вне ПК (публичный IP ВМ статический — `153.51.182.81`).
 JSON-ключ сервисного аккаунта **не нужен и нигде не скачивается**: версия функции прикреплена к сервисному аккаунту **`moex-backup-s3`**
 (`compute.editor` на каталог `default` + `functions.functionInvoker` на каталог для вызова из триггеров), IAM-токен функция получает из контекста вызова или метаданных ВМ.

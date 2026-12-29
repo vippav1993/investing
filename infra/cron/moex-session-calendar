@@ -1,0 +1,4 @@
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Sync session_calendar from MOEX ISS at 19:50 MSK (16:50 UTC) — moved from 23:35 MSK because VM powers off at 20:00 MSK.
+50 16 * * * root /opt/investing/ops/sync_session_calendar.sh >> /var/log/moex-calendar-sync.log 2>&1

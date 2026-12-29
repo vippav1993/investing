@@ -699,9 +699,9 @@ Docker Compose smoke не засчитывается: Linux engine Docker на �
     В обоих прогонах база дошла до цели и сама вышла в `promote` (`pg_is_in_recovery() = false`), `labels = "IN_BASE,BEFORE_TARGET"` —
     строка из базы и строка до `T_target` **есть**, строка после `T_target` **отсутствует**. После тестов `0` тестовых БД, `0` оставшихся
     контейнеров и `0` временных каталогов (уборка `trap` проверена и на успешном пути, и на сбоях).
-  - **Автоматизация на VPS (`cron` активен):** ежедневно `23:35` МСК — синхронизация `session_calendar` по факту MOEX ISS
-    (`/etc/cron.d/moex-session-calendar`); `00:10` МСК — `pg_logical_backup_verify.sh` (`/etc/cron.d/moex-backups`, лог
-    `/var/log/moex-logical-backup.log`); `00:30` МСК — `pg_basebackup_and_rotate.sh` (тот же файл cron, лог `/var/log/moex-basebackup.log`).
+  - **Автоматизация на VPS (`cron` активен):** `19:50` МСК — синхронизация `session_calendar` по факту MOEX ISS
+    (`/etc/cron.d/moex-session-calendar`, перенесена с `23:35` из-за выключения ВМ в `20:00`); `19:35` МСК — `pg_logical_backup_verify.sh` + выгрузка в S3 (`/etc/cron.d/moex-backups`, логи
+    `/var/log/moex-logical-backup.log` и `/var/log/moex-s3-backup.log`); `19:40` МСК — `pg_basebackup_and_rotate.sh` (тот же файл cron, лог `/var/log/moex-basebackup.log`).
   - **Оффсайт-копия резервных копий на ПК оператора — НАСТРОЕНА И ПРОВЕРЕНА (26.12.2026, решение человека):** на Windows-ПК установлена
     и зарегистрирована задача Планировщика заданий **`MoexVPSBackupPull`** (скрипт `scripts/ops/pull_backups_to_windows.ps1`, копия также
     размещена независимо от репо в `C:\Users\Prolex\Backups\moex\pull_backups_to_windows.ps1`). Триггер: каждые **2 часа** (`PT2H`) +

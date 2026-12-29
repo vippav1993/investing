@@ -336,14 +336,21 @@ cd /opt/investing && sudo docker compose exec -T -u postgres db psql -d postgres
 
 Ожидание здоровья: `failed_count` не растёт между проверками, а `last_failed_time` пуст (`NULL`) или не меняется после старта (если `failed_count` начнёт расти — смотреть `sudo docker compose logs --tail=80 db` и права `/opt/backups/moex/wal`, который должен принадлежать `uid=999` пользователя `postgres` контейнера).
 
-### C2. Расписание cron на текущем VPS (уже установлено и активно)
+### C2. Расписание cron на текущем VPS (установлено и активно; ВМ работает по графику 09:40–20:00 МСК в торговые дни ОС MOEX)
 
-- `/etc/cron.d/moex-session-calendar` — ежедневно в `20:35 UTC` (`23:35 МСК`): `/opt/investing/ops/sync_session_calendar.sh` → лог `/var/log/moex-calendar-sync.log` (дописывает торговые дни `main` по факту SBER `TRADINGSESSION=1` из MOEX ISS — для критерия `MAIN_TRADING_DAYS_20`).
-- `/etc/cron.d/moex-backups`:
-  - `21:10 UTC` (`00:10 МСК`) — `pg_logical_backup_verify.sh` → лог `/var/log/moex-logical-backup.log`;
-  - `21:30 UTC` (`00:30 МСК`) — `pg_basebackup_and_rotate.sh` → лог `/var/log/moex-basebackup.log`.
+Питанием ВМ управляет Cloud Function `moex-vm-power-scheduler` (см. корневой README, keyless-схема без JSON-ключа): включение `09:40 МСК` и выключение `20:00 МСК` по будням с фильтром торговых дней MOEX внутри функции. Поэтому все вечерние задачи выполняются до `20:00 МСК`:
 
-Проверка, что задания реально отработали ночью (на следующий день): открыть хвосты двух логов в `/var/log/` — последняя строка каждого JSON должна иметь `"ok": true`.
+- `/etc/cron.d/moex-kimi-analysis` — `53 6 * * 1-5` (**09:53 МСК**) и `43 16 * * 1-5` (**19:43 МСК**, жёсткий таймаут 540 с → конец не позже ~19:52:20 МСК): `run_server_kimi_job.py --kind morning|evening` (логи `/var/log/moex-kimi-jobs/`).
+- `/etc/cron.d/moex-exchange-measures` — `*/30` (каждые 30 мин, пока ВМ включена) и дополнительно `47 6 * * 1-5` (**09:47 МСК** пн–пт, до утреннего Kimi в 09:53): синхронизация мер/уведомлений MOEX ISS в `documents` (эталон `infra/cron/moex-exchange-measures`).
+- `/etc/cron.d/moex-backups` (эталон `infra/cron/moex-backups`):
+  - `20 16 * * *` (`19:20 МСК`) — очистка WAL-файлов старше 48 ч;
+  - `35 16 * * *` (`19:35 МСК`) — `pg_logical_backup_verify.sh` (`/var/log/moex-logical-backup.log`) и при успехе `upload_backups_to_s3.py --latest 1` (`/var/log/moex-s3-backup.log`) в приватный бакет `moex-prolex-pg-backups-2026`;
+  - `40 16 * * *` (`19:40 МСК`) — `pg_basebackup_and_rotate.sh` (`/var/log/moex-basebackup.log`).
+- `/etc/cron.d/moex-session-calendar` (эталон `infra/cron/moex-session-calendar`) — `50 16 * * *` (**19:50 МСК**): `/opt/investing/ops/sync_session_calendar.sh` → лог `/var/log/moex-calendar-sync.log` (дописывает торговые дни `main` по факту SBER `TRADINGSESSION=1` из MOEX ISS — для критерия `MAIN_TRADING_DAYS_20`; перенесено с `23:35 МСК` из-за выключения ВМ в 20:00).
+- `/etc/cron.d/moex-daily-report` — `25 16 * * *` (**19:25 МСК**): `daily_report_and_scenarios.sh` (`/var/log/moex-daily-report.log`).
+- Планировщик `systemd` (не cron): `moex-paper-window-start.timer` (`09:45 МСК`, `Persistent=true`, стартует paper-окно только в торговые дни через `exchange_day_guard.py`), `moex-paper-window-stop.timer` (`19:10 МСК`, мягкий стоп `SIGINT`).
+
+Проверка результата работы cron-задач (пока ВМ включена): открыть хвосты логов в `/var/log/` — последняя JSON-строка логического бэкапа должна иметь `"ok": true`, а статусы Kimi в `/var/log/moex-kimi-jobs/last_*_status.json` — `"status": "OK"` (или `"SKIPPED_NOT_TRADING_DAY"` в праздник).
 
 ### C3. Боевой ручной PITR на новом чистом томе (когда реально нужно восстановление всего кластера на момент T)
 

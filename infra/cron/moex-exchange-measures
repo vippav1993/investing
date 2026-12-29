@@ -2,4 +2,6 @@ SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # Incremental sync of official MOEX ISS /sitenews notices into documents every 30 min.
 # Full 35d window is also refreshed daily in moex-daily-report (daily_report_and_scenarios.sh step 1d).
+# Extra run at 09:47 MSK on weekdays fills 09:40-10:00 gap (VM powers on at 09:40) before morning Kimi at 09:53 MSK.
+47 6 * * 1-5 root cd /opt/investing && /usr/bin/docker compose run --rm --no-deps -T app python scripts/sync_moex_exchange_measures.py --list-days-back 3 --max-bodies 150 >> /var/log/moex-exchange-measures.log 2>&1
 */30 * * * * root cd /opt/investing && /usr/bin/docker compose run --rm --no-deps -T app python scripts/sync_moex_exchange_measures.py --list-days-back 3 --max-bodies 150 >> /var/log/moex-exchange-measures.log 2>&1

@@ -9,6 +9,10 @@ Supports fresh IS/OOS window runs and incremental continuation via exported `sta
 
 Execution rules (no lookahead):
 - Signals produced on bar close `end_ts` are queued and executed at the NEXT bar's `open`.
+- Bar eligibility uses `end_ts <= now_close_ts` (exchange bar period end), NOT `available_ts`:
+  in `bars` `available_ts` is our poller ingestion/backfill wall time (can be seconds or hours
+  after `end_ts`), so gating on it would tie model trades to collector restart timing. Feed/
+  approval latency vs next-open price is bounded by `entry_cap_bps` and `slippage_bps_per_side`.
 - Entry price caps (`max_entry_price` LONG / `min_entry_price` SHORT) are honored on slipped price.
 - Protective stop uses the initial signal stop (never trailed); stop checked intrabar after open
   executions (same-bar entry+stop -> stop counted conservatively). Gap through stop fills at open.
@@ -368,14 +372,14 @@ def run_bar_simulation(
         # 3. Strategy evaluation on bar close.
         if in_eval_window:
             for uid, bar in sorted(bars_here.items()):
-                if bar.end_ts != now_close_ts or bar.available_ts > now_close_ts:
+                if bar.end_ts != now_close_ts:
                     continue
                 all_b = clean_by_uid.get(uid, [])
                 end_idx = bisect_right(ends_by_uid.get(uid, []), now_close_ts)
                 hist = [
                     b
                     for b in all_b[max(0, end_idx - warmup_bars_count) : end_idx]
-                    if b.available_ts <= now_close_ts
+                    if b.end_ts <= now_close_ts
                 ]
                 if not hist:
                     continue

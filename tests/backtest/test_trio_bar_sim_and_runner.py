@@ -291,3 +291,44 @@ def test_backtest_runner_dry_run_is_oos_embargo_plateau_and_json_finite() -> Non
     assert "NaN" not in s and "Infinity" not in s
     st = make_strategy_instance("trio_trend_pullback_5m_v1", {"rsi_long_max": "41"})
     assert st.params.rsi_long_max == Decimal("41")
+
+
+def test_poller_ingestion_lag_available_ts_does_not_suppress_signals() -> None:
+    base = mk_bars("u1", 220, Decimal("100"))
+    for i in range(40, 70):
+        st = T0 + timedelta(minutes=5 * i)
+        px = Decimal("120") - Decimal(i - 40) * Decimal("1.5")
+        base[i] = base[i].model_copy(
+            update={
+                "start_ts": st,
+                "end_ts": st + timedelta(minutes=5),
+                "available_ts": st + timedelta(minutes=5),
+                "open": px,
+                "high": px + Decimal("0.5"),
+                "low": px - Decimal("2.0"),
+                "close": px - Decimal("1.0"),
+            }
+        )
+    lagged = []
+    for i, b in enumerate(base):
+        lag = timedelta(hours=14) if i < 50 else timedelta(seconds=37)
+        lagged.append(b.model_copy(update={"available_ts": b.end_ts + lag}))
+
+    common = {
+        "bars_by_uid": {"u1": base},
+        "meta_by_uid": {"u1": ("TEST", "TQBR", 1)},
+        "code_version": "test-sim-v1",
+        "slippage_bps_per_side": Decimal("1"),
+        "commission_bps_per_side": Decimal("3"),
+        "close_open_at_end": False,
+    }
+    r_base = run_bar_simulation(strategy=ScriptedStrategy("cycle"), **common)
+    r_lag = run_bar_simulation(
+        strategy=ScriptedStrategy("cycle"),
+        **(common | {"bars_by_uid": {"u1": lagged}}),
+    )
+    assert len(r_base.closed_cycles) > 0
+    assert r_lag.stats == r_base.stats
+    assert [c["net_pnl_rub"] for c in r_lag.closed_cycles] == [
+        c["net_pnl_rub"] for c in r_base.closed_cycles
+    ]

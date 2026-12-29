@@ -41,7 +41,7 @@ from moex_agent.core.audit_store import append_audit_sqlalchemy  # noqa: E402
 from moex_agent.core.messages import BarEvent  # noqa: E402
 from moex_agent.strategies.top100_trio import build_trio_strategies  # noqa: E402
 
-S0_CODE_VERSION = "sandbox-s0-frozen-v1"
+S0_CODE_VERSION = "sandbox-s0-frozen-v2"
 S0_SNAPSHOT_EVENT = "quant_s0_shadow_snapshot"
 
 
@@ -226,7 +226,9 @@ def update_s0_snapshot(
                 raw_pe: Any = cand_state.get("params_echo")
                 params_prev: Mapping[str, Any] = raw_pe if isinstance(raw_pe, Mapping) else {}
                 same_cfg = (
-                    abs(_d(params_prev.get("risk_per_trade_rub") or 0) - risk_pt) < Decimal("0.01")
+                    params_prev.get("code_version") == S0_CODE_VERSION
+                    and abs(_d(params_prev.get("risk_per_trade_rub") or 0) - risk_pt)
+                    < Decimal("0.01")
                     and int(params_prev.get("max_concurrent_positions") or 0)
                     == max_concurrent_positions
                     and abs(_d(params_prev.get("slippage_bps_per_side") or 0) - slippage_bps)
@@ -292,7 +294,9 @@ def update_s0_snapshot(
                 "на open следующего бара. Комиссия и проскальзывание взяты из поля costs. Риск на сделку и "
                 "лимит номинала позиции соответствуют ядру песочницы (risk_budget ~7500 ₽, max_order_notional 5% NAV, "
                 "максимум max_concurrent_positions одновременных позиций на стратегию). Это МОДЕЛЬНЫЙ теневой ряд, "
-                "не реальный PnL счетов; для оценки превосходства нужна выборка недель/месяцев и N сделок."
+                "не реальный PnL счетов; для оценки превосходства нужна выборка недель/месяцев и N сделок. "
+                "Отбор баров ведётся по биржевому времени закрытия end_ts (поле available_ts в bars — время "
+                "загрузки поллером и на бэкфилле отстаёт на часы; сигнал исполняется на open следующего бара)."
             ),
             "strategies": strategies_out,
         }

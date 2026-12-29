@@ -173,6 +173,23 @@ def _candidate_runtimes() -> list[str]:
     return ordered
 
 
+def _clean_yc_error(proc: subprocess.CompletedProcess[str]) -> str:
+    raw = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    kept: list[str] = []
+    for line in raw.splitlines():
+        low = line.lower()
+        if (
+            "trace file" in low
+            or "config/yandex-cloud/logs" in low
+            or "if you are going to ask" in low
+            or line.strip() in ("", "|", "ERROR:")
+        ):
+            continue
+        kept.append(line.strip())
+    text = "\n".join(kept).strip()
+    return text[:1800] if text else f"yc exited with rc={proc.returncode}"
+
+
 def create_version_with_fallback(active_from: str, zip_path: Path) -> str:
     errors: list[str] = []
     for rt in _candidate_runtimes():
@@ -180,11 +197,12 @@ def create_version_with_fallback(active_from: str, zip_path: Path) -> str:
             create_version(active_from, zip_path, rt)
             return rt
         except InstallerError as exc:
-            errors.append(f"{rt}: {str(exc)[-400:]}")
-            print(
-                f"[version] runtime {rt} failed, trying next candidate ({str(exc)[-140:]})",
-                flush=True,
+            msg = str(exc)
+            errors.append(f"{rt}: {msg[:1200]}")
+            first_line = next(
+                (ln for ln in msg.splitlines() if "Field" in ln or "pattern" in ln), msg[:200]
             )
+            print(f"[version] runtime {rt} failed: {first_line[:240]}", flush=True)
     raise InstallerError("all runtime candidates failed:\n" + "\n".join(errors[-4:]))
 
 
@@ -254,8 +272,6 @@ def create_version(active_from: str, zip_path: Path, runtime: str) -> None:
         SA_ID,
         "--source-path",
         str(zip_path),
-        "--tags",
-        "$latest",
         "--folder-id",
         FOLDER_ID,
     ]
@@ -266,27 +282,25 @@ def create_version(active_from: str, zip_path: Path, runtime: str) -> None:
         f"ACTIVE_FROM={active_from}",
     ]
     proc = _run_yc([*base, *env_pair], check=False, timeout=300)
-    if proc.returncode != 0:
-        err_blob = ((proc.stderr or "") + (proc.stdout or "")).lower()
-        if any(k in err_blob for k in ("environment", "flag", "unknown", "invalid")):
-            proc2 = _run_yc(
-                [
-                    *base,
-                    "--environment",
-                    f"VM_INSTANCE_ID={INSTANCE_ID},ACTIVE_FROM={active_from}",
-                ],
-                check=False,
-                timeout=300,
-            )
-            if proc2.returncode != 0:
-                raise InstallerError(
-                    "version create failed (comma-env fallback too): "
-                    f"{((proc.stderr or '') + ' | ' + (proc2.stderr or '') + ' | ' + (proc2.stdout or ''))[-900:]}"
-                )
+    if proc.returncode == 0:
+        return
+    err_blob = ((proc.stderr or "") + (proc.stdout or "")).lower()
+    if "unknown flag" in err_blob:
+        proc2 = _run_yc(
+            [
+                *base,
+                "--environment",
+                f"VM_INSTANCE_ID={INSTANCE_ID},ACTIVE_FROM={active_from}",
+            ],
+            check=False,
+            timeout=300,
+        )
+        if proc2.returncode == 0:
             return
         raise InstallerError(
-            f"version create failed: {((proc.stderr or '') + ' | ' + (proc.stdout or ''))[-900:]}"
+            "version create failed (comma-env fallback too): " + _clean_yc_error(proc2)
         )
+    raise InstallerError("version create failed: " + _clean_yc_error(proc))
 
 
 def _get_vm_status() -> str:
@@ -504,8 +518,6 @@ def _create_timer(name: str, cron: str, action: str) -> None:
             "$latest",
             "--invoke-function-service-account-id",
             SA_ID,
-            "--retry-attempts",
-            "0",
             "--folder-id",
             FOLDER_ID,
         ],
@@ -521,6 +533,14 @@ def phase2_activate(active_from: str = DEFAULT_ACTIVE_FROM) -> dict[str, Any]:
     ensure_invoker_binding()
     runtime = create_version_with_fallback(active_from, zip_path)
     print(f"[phase2] version created and activated as $latest (runtime={runtime})", flush=True)
+
+    probe = invoke_fn({"action": "stop", "dry_run": True, "date_override": active_from})
+    if not (
+        probe.get("ok") is True
+        and probe.get("dry_run") is True
+        and probe.get("broker_power_rpc_sent") is False
+    ):
+        raise InstallerError(f"phase2 pre-activation dry-run probe failed: {probe}")
 
     existing = _trigger_names(_list_triggers())
     created_now: list[str] = []

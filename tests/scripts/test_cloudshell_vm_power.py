@@ -107,6 +107,13 @@ class FakeYc:
             self.functions.add(args[3])
             out = json.dumps({"name": args[3]})
         elif args[:3] == ["serverless", "function", "version"]:
+            if "--tags" in args and "$latest" in args:
+                return subprocess.CompletedProcess(
+                    args,
+                    1,
+                    stdout="",
+                    stderr="tag: Field does not match the pattern /[a-z][-_0-9a-z]*/",
+                )
             idx = args.index("--environment")
             env_vals = [args[i + 1] for i, a in enumerate(args) if a == "--environment"]
             if len(env_vals) == 1 and "," in env_vals[0]:
@@ -132,6 +139,12 @@ class FakeYc:
             )
             out = json.dumps(resp)
         elif args[:3] == ["serverless", "trigger", "create"]:
+            if "--retry-attempts" in args:
+                ra = args[args.index("--retry-attempts") + 1]
+                if ra not in ("1", "2", "3", "4", "5"):
+                    return subprocess.CompletedProcess(
+                        args, 1, stdout="", stderr="retry_attempts: value must be in range [1, 5]"
+                    )
             name = args[4]
             cron = args[args.index("--cron-expression") + 1]
             payload = args[args.index("--payload") + 1]
@@ -220,7 +233,11 @@ def test_phase2_creates_exact_timers_idempotently_and_pause_resume(fake_yc: Fake
         assert "--invoke-function-service-account-id" in c
         assert c[c.index("--invoke-function-service-account-id") + 1] == installer.SA_ID
         assert c[c.index("--invoke-function-name") + 1] == installer.FN_NAME
-        assert c[c.index("--retry-attempts") + 1] == "0"
+        assert "--retry-attempts" not in c
+        assert "--retry-interval" not in c
+    for c in fake_yc.calls:
+        if c[:3] == ["serverless", "function", "version"]:
+            assert "--tags" not in c
 
     installer.phase2_activate("2026-12-30")
     creates_2 = [c for c in fake_yc.calls if c[:3] == ["serverless", "trigger", "create"]]

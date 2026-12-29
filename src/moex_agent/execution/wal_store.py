@@ -481,6 +481,17 @@ WHERE order_uuid = :order_uuid AND status = 'ACTIVE'
                     ),
                     {"closed_at": event.recv_ts, "order_uuid": event.order_uuid},
                 )
+            elif event.to_status == OrderStatus.FILLED:
+                conn.execute(
+                    text(
+                        """
+UPDATE cash_reservations
+SET status = 'CONSUMED', closed_at = :closed_at
+WHERE order_uuid = :order_uuid AND status = 'ACTIVE'
+"""
+                    ),
+                    {"closed_at": event.recv_ts, "order_uuid": event.order_uuid},
+                )
             self.audit_append(
                 conn,
                 event_type="order_event_recorded",
@@ -577,6 +588,14 @@ WHERE order_uuid = :order_uuid AND status = 'ACTIVE'
                 conn.execute(
                     text(
                         "UPDATE cash_reservations SET status = 'RELEASED', closed_at = :closed_at"
+                        " WHERE order_uuid = :order_uuid AND status = 'ACTIVE'"
+                    ),
+                    {"closed_at": resolved.recv_ts, "order_uuid": resolved.order_uuid},
+                )
+            elif target == OrderStatus.FILLED:
+                conn.execute(
+                    text(
+                        "UPDATE cash_reservations SET status = 'CONSUMED', closed_at = :closed_at"
                         " WHERE order_uuid = :order_uuid AND status = 'ACTIVE'"
                     ),
                     {"closed_at": resolved.recv_ts, "order_uuid": resolved.order_uuid},

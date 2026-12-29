@@ -229,7 +229,7 @@ WHERE order_uuid = :uuid AND status = 'ACTIVE' FOR UPDATE
                 ).fetchone()
                 if reservation is not None:
                     remaining_amount = max(Decimal("0"), Decimal(str(reservation[1])) - principal)
-                    if target_status == OrderStatus.FILLED or remaining_amount <= 0:
+                    if new_status == OrderStatus.FILLED or remaining_amount <= 0:
                         conn.execute(
                             text(
                                 """
@@ -254,6 +254,14 @@ WHERE reservation_id = :rid
                 ),
                 {"status": new_status.value, "at": fill.trade_ts, "uuid": fill.order_uuid},
             )
+            if new_status == OrderStatus.FILLED:
+                conn.execute(
+                    text(
+                        "UPDATE cash_reservations SET status = 'CONSUMED', closed_at = :at"
+                        " WHERE order_uuid = :uuid AND status = 'ACTIVE'"
+                    ),
+                    {"at": fill.trade_ts, "uuid": fill.order_uuid},
+                )
             append_audit_sqlalchemy(
                 conn,
                 event_type="fill_recorded",

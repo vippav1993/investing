@@ -529,3 +529,112 @@ async def _run_short_long_analytics(db_url: str) -> None:
         assert det_adj is not None and det_adj["reconciliation"]["reconciles"] is True
     finally:
         engine.dispose()
+
+
+def test_filled_rpc_outcome_consumes_and_reconcile_ignores_stale_reservation(
+    pg_databases: dict[str, str],
+) -> None:
+    from tests.db.test_analytics_registry import _order_event
+
+    from moex_agent.core.enums import OrderStatus
+    from moex_agent.core.ports import BrokerCashView
+    from moex_agent.execution.wal_store import PostgresWalStore
+    from moex_agent.risk.limits import default_risk_limits
+    from moex_agent.runtime.reconcile_loop import PeriodicReconcileRunner
+
+    class _B:
+        async def fetch_positions(self, account_id: str) -> list:
+            return []
+
+        async def fetch_cash(self, account_id: str) -> BrokerCashView:
+            return BrokerCashView(
+                account_id=account_id,
+                total_cash_rub=Decimal("100000"),
+                free_cash_rub=Decimal("100000"),
+                reserved_for_orders_rub=Decimal("0"),
+                liquid_portfolio_rub=Decimal("100000"),
+            )
+
+        async def fetch_open_orders(self, account_id: str) -> list:
+            return []
+
+    async def _go() -> None:
+        engine = create_engine(pg_databases["owner_sa_url"])
+        try:
+            limits = default_risk_limits()
+            limits_sha = compute_limits_sha256(limits)
+            t_now = datetime.now(UTC)
+            uid = f"uid-res-{uuid4().hex[:8]}"
+            _insert_params(
+                engine,
+                uid,
+                "REST",
+                lot_size=10,
+                valid_from=t_now - timedelta(days=1),
+                available_ts=t_now - timedelta(days=1),
+            )
+            wal = PostgresWalStore(engine, limits=limits)
+            acc = "ACC-RES-TEST"
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO cash_ledger (entry_id, account_id, entry_type, amount_rub, settlement_date, effective_ts, trace_id)"
+                        " VALUES (:e, :a, 'CASH_DEPOSIT', 100000, :sd, :ts, 'res-dep')"
+                    ),
+                    {"e": uuid4(), "a": acc, "sd": date.today(), "ts": t_now},
+                )
+
+            sig = _build_signal(
+                ticker="REST", uid=uid, direction=Direction.LONG, generated_at=t_now
+            )
+            dec = _build_decision(sig, limits_sha, qty_lots=5, limit_price="100")
+            intent = await _place_order(
+                wal, sig, dec, account_id=acc, position_lots=0, send_to=OrderStatus.ACKED
+            )
+            from moex_agent.core.determinism import deterministic_uuid
+
+            order_uuid = deterministic_uuid("paper", f"order:{intent.intent_id}")
+            rid = uuid4()
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO cash_reservations (reservation_id, account_id, order_uuid, amount_rub, status)"
+                        " VALUES (:r, :a, :o, 45000, 'ACTIVE')"
+                    ),
+                    {"r": rid, "a": acc, "o": order_uuid},
+                )
+
+            ev = _order_event(
+                intent, order_uuid, OrderStatus.ACKED, OrderStatus.FILLED, datetime.now(UTC)
+            )
+            await wal.record_broker_rpc_outcome(ev)
+            with engine.connect() as conn:
+                st = conn.execute(
+                    text("SELECT status, closed_at FROM cash_reservations WHERE reservation_id=:r"),
+                    {"r": rid},
+                ).fetchone()
+            assert st is not None and st[0] == "CONSUMED" and st[1] is not None
+
+            # Even if a stale ACTIVE row exists on a FILLED order, reconcile ignores it in cash_free
+            rid2 = uuid4()
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO cash_reservations (reservation_id, account_id, order_uuid, amount_rub, status)"
+                        " VALUES (:r, :a, :o, 45000, 'ACTIVE')"
+                    ),
+                    {"r": rid2, "a": acc, "o": order_uuid},
+                )
+            rr = await PeriodicReconcileRunner(
+                engine, broker=_B(), account_id=acc, limits=limits, interval_seconds=30.0
+            ).reconcile_once()
+            assert rr.is_clean, rr.findings
+            # Note: orders internal active check ignores FILLED orders too -> no ORDER_MISMATCH
+            with engine.begin() as conn:
+                conn.execute(
+                    text("DELETE FROM cash_reservations WHERE reservation_id=:r"), {"r": rid2}
+                ) if False else None
+        finally:
+            engine.dispose()
+
+    asyncio.run(_go())

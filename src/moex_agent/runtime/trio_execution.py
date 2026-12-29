@@ -565,8 +565,10 @@ class ProtectiveStopMonitor:
                 str(
                     conn.execute(
                         text(
-                            "SELECT COALESCE(SUM(amount_rub), 0) FROM cash_reservations"
-                            " WHERE account_id = :acc AND status = 'ACTIVE'"
+                            "SELECT COALESCE(SUM(cr.amount_rub), 0) FROM cash_reservations cr"
+                            " JOIN orders o ON o.order_uuid = cr.order_uuid"
+                            " WHERE cr.account_id = :acc AND cr.status = 'ACTIVE'"
+                            " AND o.status NOT IN ('FILLED', 'CANCELED', 'REJECTED', 'EXPIRED')"
                         ),
                         {"acc": self.account_id},
                     ).scalar_one()

@@ -559,32 +559,69 @@ def phase2_activate(active_from: str = DEFAULT_ACTIVE_FROM) -> dict[str, Any]:
             timeout=60,
         )
         if p.returncode == 0 and (p.stdout or "").strip():
-            try:
-                obj = json.loads(p.stdout)
-                trig_details.append(
-                    {
-                        "name": obj.get("name", name),
-                        "id": obj.get("id"),
-                        "status": obj.get("status"),
-                        "cron": (obj.get("triggerSpec") or {})
-                        .get("timer", {})
-                        .get("cronExpression"),
-                    }
-                )
-            except ValueError:
-                trig_details.append({"name": name, "raw_ok": True})
+            obj = json.loads(p.stdout)
+            trig_details.append(_trigger_summary(obj, name))
         else:
             trig_details.append({"name": name, "get_rc": p.returncode})
 
+    by_name = {str(d.get("name")): d for d in trig_details}
+    s_trig = by_name.get(TRIG_START, {})
+    t_trig = by_name.get(TRIG_STOP, {})
+    phase2_ok = (
+        s_trig.get("cron") == CRON_START
+        and s_trig.get("action") == "start"
+        and s_trig.get("status") == "ACTIVE"
+        and t_trig.get("cron") == CRON_STOP
+        and t_trig.get("action") == "stop"
+        and t_trig.get("status") == "ACTIVE"
+    )
+
     result = {
-        "phase2_ok": True,
+        "phase2_ok": phase2_ok,
         "active_from": active_from,
         "newly_created_triggers": created_now,
         "triggers": trig_details,
         "schedule_msk": {"start": "09:40 MON-FRI (trading days only)", "stop": "20:00 MON-FRI"},
     }
     print("PHASE2_RESULT=" + json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+    if not phase2_ok:
+        raise InstallerError(f"phase2 timer verification failed: {trig_details}")
     return result
+
+
+def _trigger_summary(obj: dict[str, Any], default_name: str) -> dict[str, Any]:
+    rule = obj.get("rule") or obj.get("triggerSpec") or obj.get("trigger_spec") or {}
+    timer = (rule.get("timer") or {}) if isinstance(rule, dict) else {}
+    if not isinstance(timer, dict):
+        timer = {}
+    cron = timer.get("cronExpression") or timer.get("cron_expression")
+    raw_payload = timer.get("payload")
+    action = None
+    if isinstance(raw_payload, str) and raw_payload.strip():
+        try:
+            p_obj = json.loads(raw_payload)
+            if isinstance(p_obj, dict):
+                action = p_obj.get("action")
+        except ValueError:
+            action = None
+    inv = (
+        timer.get("invokeFunctionWithRetry")
+        or timer.get("invoke_function_with_retry")
+        or timer.get("invokeFunction")
+        or timer.get("invoke_function")
+        or {}
+    )
+    if not isinstance(inv, dict):
+        inv = {}
+    return {
+        "name": obj.get("name", default_name),
+        "id": obj.get("id"),
+        "status": obj.get("status"),
+        "cron": cron,
+        "action": action,
+        "function_tag": inv.get("functionTag") or inv.get("function_tag"),
+        "service_account_id": inv.get("serviceAccountId") or inv.get("service_account_id"),
+    }
 
 
 def _pause_resume(action: str) -> dict[str, Any]:
@@ -621,8 +658,10 @@ def status_report() -> dict[str, Any]:
         )
         if p.returncode == 0 and (p.stdout or "").strip():
             try:
-                details.append(json.loads(p.stdout))
-                continue
+                obj = json.loads(p.stdout)
+                if isinstance(obj, dict):
+                    details.append(_trigger_summary(obj, name))
+                    continue
             except ValueError:
                 pass
         details.append({"name": name, "present_in_list": any(t.get("name") == name for t in ours)})

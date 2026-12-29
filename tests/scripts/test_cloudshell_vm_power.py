@@ -152,8 +152,19 @@ class FakeYc:
                 "name": name,
                 "id": f"tr-{name}",
                 "status": "ACTIVE",
-                "cron": cron,
-                "payload": payload,
+                "rule": {
+                    "timer": {
+                        "cronExpression": cron,
+                        "payload": payload,
+                        "invokeFunctionWithRetry": {
+                            "functionId": "fn-id-1",
+                            "functionTag": args[args.index("--invoke-function-tag") + 1],
+                            "serviceAccountId": args[
+                                args.index("--invoke-function-service-account-id") + 1
+                            ],
+                        },
+                    }
+                },
             }
             out = json.dumps(self.triggers[name])
         elif args[:3] == ["serverless", "trigger", "list"]:
@@ -220,12 +231,17 @@ def test_phase2_creates_exact_timers_idempotently_and_pause_resume(fake_yc: Fake
         installer.TRIG_START,
         installer.TRIG_STOP,
     }
-    t_start = fake_yc.triggers[installer.TRIG_START]
-    t_stop = fake_yc.triggers[installer.TRIG_STOP]
-    assert t_start["cron"] == "40 6 ? * MON-FRI"
-    assert t_stop["cron"] == "0 17 ? * MON-FRI"
-    assert json.loads(t_start["payload"]) == {"action": "start", "source": "timer"}
-    assert json.loads(t_stop["payload"]) == {"action": "stop", "source": "timer"}
+    tm_start = fake_yc.triggers[installer.TRIG_START]["rule"]["timer"]
+    tm_stop = fake_yc.triggers[installer.TRIG_STOP]["rule"]["timer"]
+    assert tm_start["cronExpression"] == "40 6 ? * MON-FRI"
+    assert tm_stop["cronExpression"] == "0 17 ? * MON-FRI"
+    assert json.loads(tm_start["payload"]) == {"action": "start", "source": "timer"}
+    assert json.loads(tm_stop["payload"]) == {"action": "stop", "source": "timer"}
+    assert [d["cron"] for d in res["triggers"]] == ["40 6 ? * MON-FRI", "0 17 ? * MON-FRI"]
+    assert [d["action"] for d in res["triggers"]] == ["start", "stop"]
+    assert all(d["status"] == "ACTIVE" for d in res["triggers"])
+    assert all(d["function_tag"] == "$latest" for d in res["triggers"])
+    assert all(d["service_account_id"] == installer.SA_ID for d in res["triggers"])
 
     creates_1 = [c for c in fake_yc.calls if c[:3] == ["serverless", "trigger", "create"]]
     assert len(creates_1) == 2
@@ -279,3 +295,10 @@ def test_runtime_fallback_when_list_empty_and_first_runtime_rejected(
     assert res["phase1_ok"] is True
     assert res["runtime"] == "python311"
     assert res["triggers_created"] is False
+
+
+def test_phase2_fails_closed_if_existing_trigger_has_wrong_cron(fake_yc: FakeYc) -> None:
+    installer.phase2_activate("2026-12-30")
+    fake_yc.triggers[installer.TRIG_STOP]["rule"]["timer"]["cronExpression"] = "0 19 ? * MON-FRI"
+    with pytest.raises(installer.InstallerError):
+        installer.phase2_activate("2026-12-30")

@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -143,17 +144,48 @@ def _parse_json_list(raw: str) -> list[dict[str, Any]]:
     return []
 
 
-def _pick_runtime() -> str:
-    proc = _run_yc(["serverless", "function", "runtime", "list", "--format", "json"])
-    items = _parse_json_list(proc.stdout)
-    ids = [str(it.get("id") or "") for it in items if it.get("id")]
-    for preferred in ("python312", "python311", "python310"):
-        if preferred in ids:
-            return preferred
-    py3 = sorted([r for r in ids if r.startswith("python3")], reverse=True)
-    if py3:
-        return py3[0]
-    raise InstallerError(f"no python3 runtime found in {ids[:20]}")
+_PREFERRED_RUNTIMES = ("python312", "python311", "python310", "python314")
+
+
+def _candidate_runtimes() -> list[str]:
+    found: set[str] = set()
+    proc = _run_yc(
+        [
+            "serverless",
+            "function",
+            "runtime",
+            "list",
+            "--folder-id",
+            FOLDER_ID,
+            "--format",
+            "json",
+        ],
+        check=False,
+        timeout=60,
+    )
+    blob = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    found.update(re.findall(r"\bpython3\d+\b", blob))
+    ordered: list[str] = [r for r in _PREFERRED_RUNTIMES if r in found]
+    ordered += sorted(found - set(ordered), reverse=True)
+    for r in _PREFERRED_RUNTIMES:
+        if r not in ordered:
+            ordered.append(r)
+    return ordered
+
+
+def create_version_with_fallback(active_from: str, zip_path: Path) -> str:
+    errors: list[str] = []
+    for rt in _candidate_runtimes():
+        try:
+            create_version(active_from, zip_path, rt)
+            return rt
+        except InstallerError as exc:
+            errors.append(f"{rt}: {str(exc)[-400:]}")
+            print(
+                f"[version] runtime {rt} failed, trying next candidate ({str(exc)[-140:]})",
+                flush=True,
+            )
+    raise InstallerError("all runtime candidates failed:\n" + "\n".join(errors[-4:]))
 
 
 def ensure_function_exists() -> bool:
@@ -236,9 +268,7 @@ def create_version(active_from: str, zip_path: Path, runtime: str) -> None:
     proc = _run_yc([*base, *env_pair], check=False, timeout=300)
     if proc.returncode != 0:
         err_blob = ((proc.stderr or "") + (proc.stdout or "")).lower()
-        if "environment" in err_blob and (
-            "flag" in err_blob or "unknown" in err_blob or "map" in err_blob
-        ):
+        if any(k in err_blob for k in ("environment", "flag", "unknown", "invalid")):
             proc2 = _run_yc(
                 [
                     *base,
@@ -250,11 +280,12 @@ def create_version(active_from: str, zip_path: Path, runtime: str) -> None:
             )
             if proc2.returncode != 0:
                 raise InstallerError(
-                    f"version create failed (fallback too): {(proc2.stderr or '')[-800:]}"
+                    "version create failed (comma-env fallback too): "
+                    f"{((proc.stderr or '') + ' | ' + (proc2.stderr or '') + ' | ' + (proc2.stdout or ''))[-900:]}"
                 )
             return
         raise InstallerError(
-            f"version create failed: {((proc.stderr or '') + (proc.stdout or ''))[-800:]}"
+            f"version create failed: {((proc.stderr or '') + ' | ' + (proc.stdout or ''))[-900:]}"
         )
 
 
@@ -344,16 +375,15 @@ def phase1_dry_run(active_from: str = DEFAULT_ACTIVE_FROM) -> dict[str, Any]:
     print(f"[phase1] VM status before: {status_before}", flush=True)
 
     _run_yc(["resource-manager", "folder", "get", FOLDER_ID, "--format", "json"], timeout=60)
-    runtime = _pick_runtime()
     created = ensure_function_exists()
-    print(f"[phase1] function ensured (newly_created={created}), runtime={runtime}", flush=True)
+    print(f"[phase1] function ensured (newly_created={created})", flush=True)
 
     invoker_ok = ensure_invoker_binding()
     print("[phase1] invoker role binding verified", flush=True)
 
     print(f"[phase1] creating version ACTIVE_FROM={active_from} ...", flush=True)
-    create_version(active_from, zip_path, runtime)
-    print("[phase1] version created and activated as $latest", flush=True)
+    runtime = create_version_with_fallback(active_from, zip_path)
+    print(f"[phase1] version created ({runtime}) and activated as $latest", flush=True)
 
     checks: list[dict[str, Any]] = [
         {
@@ -487,10 +517,10 @@ def phase2_activate(active_from: str = DEFAULT_ACTIVE_FROM) -> dict[str, Any]:
     print("[phase2] building verified source zip and creating version...", flush=True)
     index_bytes = download_verified_index(max_attempts=10, sleep_s=3.0)
     zip_path = build_source_zip(index_bytes)
-    runtime = _pick_runtime()
     ensure_function_exists()
     ensure_invoker_binding()
-    create_version(active_from, zip_path, runtime)
+    runtime = create_version_with_fallback(active_from, zip_path)
+    print(f"[phase2] version created and activated as $latest (runtime={runtime})", flush=True)
 
     existing = _trigger_names(_list_triggers())
     created_now: list[str] = []

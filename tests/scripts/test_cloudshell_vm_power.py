@@ -239,3 +239,26 @@ def test_parse_invoke_body_variants() -> None:
     assert installer._parse_invoke_body(json.dumps({"statusCode": 200, "body": s})) == inner
     noisy = "some log line\n" + json.dumps({"body": s}) + "\ntrailing"
     assert installer._parse_invoke_body(noisy) == inner
+
+
+def test_runtime_fallback_when_list_empty_and_first_runtime_rejected(
+    fake_yc: FakeYc, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orig_call = fake_yc.__call__
+
+    def wrapped(
+        args: list[str], *, timeout: int = 180, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        if args[:3] == ["serverless", "function", "runtime"]:
+            return subprocess.CompletedProcess(args, 0, stdout="[]", stderr="")
+        if args[:3] == ["serverless", "function", "version"] and "python312" in args:
+            return subprocess.CompletedProcess(
+                args, 1, stdout="", stderr="INVALID_ARGUMENT: runtime python312 is not supported"
+            )
+        return orig_call(args, timeout=timeout, check=check)
+
+    monkeypatch.setattr(installer, "_run_yc", wrapped)
+    res = installer.phase1_dry_run("2026-12-30")
+    assert res["phase1_ok"] is True
+    assert res["runtime"] == "python311"
+    assert res["triggers_created"] is False

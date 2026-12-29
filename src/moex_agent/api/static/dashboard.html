@@ -5,8 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MOEX-Agent — Терминал сценариев и аналитики сделок</title>
   <link rel="stylesheet" href="/dashboard/dashboard.css">
+  <link rel="stylesheet" href="/dashboard/quant_dashboard.css">
   <script src="/dashboard/boot.js"></script>
   <script src="/dashboard/dashboard.js" defer></script>
+  <script src="/dashboard/quant_dashboard.js" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -72,6 +74,7 @@
     <button id="tab-btn-outcomes" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-panel-outcomes" data-tab="outcomes">Отчёт дня и основания</button>
     <button id="tab-btn-signals" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-panel-signals" data-tab="signals">Визуальные сигналы</button>
     <button id="tab-btn-trades" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-panel-trades" data-tab="trades">Реестр сделок</button>
+    <button id="tab-btn-quant" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-panel-quant" data-tab="quant">Квант-терминал</button>
   </nav>
 
   <main class="tabs-main">
@@ -84,7 +87,7 @@
           </div>
           <button id="btn-trio-refresh" type="button" class="btn">Обновить аналитику стратегий</button>
         </div>
-        <p class="scope-note">Каждая стратегия торгует только в виртуальной песочнице Т-Инвест на собственном счёте (старт 1 000 000 ₽) по вселенной топ-100 MOEX. Открытие позиции и закрытие по сигналу стратегии — только после нажатия вами кнопки в Telegram L2 (код живёт 60 сек). Защитный стоп позиции закрывает её автоматически через риск-ядро и EMS с уведомлением в Telegram. Боевые деньги не используются.</p>
+        <p class="scope-note">Каждая стратегия торгует только в виртуальной песочнице Т-Инвест на собственном счёте (старт 1 000 000 ₽) по вселенной топ-100 MOEX. Открытие позиции и закрытие по сигналу стратегии — только после нажатия вами кнопки в Telegram L2 (код живёт 180 с). Защитный стоп позиции закрывает её автоматически через риск-ядро и EMS с уведомлением в Telegram. Боевые деньги не используются.</p>
         <div id="trio-sandbox-error" class="inline-alert hidden" role="alert"></div>
         <div id="trio-sandbox-content"><p class="empty-state">Данные появятся после подключения внутреннего токена.</p></div>
       </section>
@@ -484,6 +487,11 @@
           <p class="empty-state">Логическая сделка не выбрана. Нажмите кнопку цикла в таблице выше, чтобы увидеть индивидуальные fills, проводки и сверку с леджером.</p>
         </div>
       </section>
+    </section>
+    <section id="tab-panel-quant" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-quant">
+      <div id="quant-root" class="qt-root">
+        <p class="empty-state">Загрузка квант-терминала…</p>
+      </div>
     </section>
   </main>
 

@@ -67,7 +67,7 @@ def _strip_js_literals_and_comments(src: str) -> str:
     return "".join(out)
 
 
-@pytest.mark.parametrize("js_name", ["dashboard.js", "boot.js"])
+@pytest.mark.parametrize("js_name", ["dashboard.js", "boot.js", "quant_dashboard.js"])
 def test_dashboard_js_has_no_forbidden_dom_or_storage_apis(js_name: str) -> None:
     js = (STATIC_DIR / js_name).read_text(encoding="utf-8")
     html = (STATIC_DIR / "dashboard.html").read_text(encoding="utf-8")
@@ -76,7 +76,7 @@ def test_dashboard_js_has_no_forbidden_dom_or_storage_apis(js_name: str) -> None
     assert 'style="' not in html and "<script>" not in html
 
 
-@pytest.mark.parametrize("js_name", ["dashboard.js", "boot.js"])
+@pytest.mark.parametrize("js_name", ["dashboard.js", "boot.js", "quant_dashboard.js"])
 def test_dashboard_js_called_helpers_and_dom_ids_exist(js_name: str) -> None:
     js = (STATIC_DIR / js_name).read_text(encoding="utf-8")
     html = (STATIC_DIR / "dashboard.html").read_text(encoding="utf-8")

@@ -50,7 +50,27 @@ def test_analytics_routes_are_get_only_and_require_token() -> None:
         "/internal/v1/analytics/daily-report",
         "/internal/v1/analytics/scenarios",
         "/internal/v1/analytics/strategy-trio",
+        "/internal/v1/analytics/quant/overview",
+        "/internal/v1/analytics/quant/strategy-deep",
+        "/internal/v1/analytics/quant/risk-exposure",
+        "/internal/v1/analytics/quant/l2-execution",
+        "/internal/v1/analytics/quant/pipeline",
     }
+    post_allowed = {
+        "/internal/v1/signals/validate",
+        "/internal/v1/quant-governance/proposals",
+        "/internal/v1/quant-governance/proposals/decision",
+        "/internal/v1/quant-governance/candidates",
+        "/internal/v1/quant-governance/proposals/mark-deployed",
+    }
+    gov_routes = {
+        r.path: r
+        for r in app.routes
+        if isinstance(r, APIRoute) and r.path.startswith("/internal/v1/quant-governance/")
+    }
+    assert set(gov_routes) == post_allowed - {"/internal/v1/signals/validate"}
+    for gr in gov_routes.values():
+        assert gr.methods == {"POST"}
     for route in routes.values():
         assert route.methods == {"GET"}
 
@@ -59,7 +79,7 @@ def test_analytics_routes_are_get_only_and_require_token() -> None:
             methods = r.methods or set()
             assert not (methods & {"PUT", "PATCH", "DELETE"})
             if methods & {"POST"}:
-                assert r.path == "/internal/v1/signals/validate"
+                assert r.path in post_allowed
 
     before = _unauth_counter()
     with TestClient(app) as client:
@@ -76,12 +96,26 @@ def test_analytics_routes_are_get_only_and_require_token() -> None:
             "/internal/v1/analytics/daily-report?account_id=ACC1",
             "/internal/v1/analytics/scenarios",
             "/internal/v1/analytics/strategy-trio",
+            "/internal/v1/analytics/quant/overview",
+            "/internal/v1/analytics/quant/strategy-deep",
+            "/internal/v1/analytics/quant/risk-exposure",
+            "/internal/v1/analytics/quant/l2-execution",
+            "/internal/v1/analytics/quant/pipeline",
         ]
         for url in urls:
             assert client.get(url).status_code == 401
             assert client.get(url, headers={"X-API-Key": "wrong-key-123456"}).status_code == 401
         after = _unauth_counter()
         assert after == pytest.approx(before + 2 * len(urls))
+        before_gov = _unauth_counter()
+        for gurl in sorted(gov_routes):
+            assert client.post(gurl, json={}).status_code == 401
+            assert (
+                client.post(gurl, json={}, headers={"X-API-Key": "wrong-key-123456"}).status_code
+                == 401
+            )
+        after_gov = _unauth_counter()
+        assert after_gov == pytest.approx(before_gov + 2 * len(gov_routes))
 
 
 def test_analytics_db_unavailable_returns_503_without_secret_leak() -> None:
@@ -245,6 +279,19 @@ def test_dashboard_static_routes_csp_and_no_secrets_or_unsafe_dom() -> None:
         assert "Визуальные сигналы" in html and "Реестр с аналитикой сделок" in html
 
         js = client.get("/dashboard/dashboard.js").text
+        qjs_r = client.get("/dashboard/quant_dashboard.js")
+        qcss_r = client.get("/dashboard/quant_dashboard.css")
+        assert qjs_r.status_code == 200 and qcss_r.status_code == 200
+        for qr in (qjs_r, qcss_r):
+            assert "no-store" in qr.headers.get("cache-control", "")
+            assert qr.headers.get("x-content-type-options") == "nosniff"
+            assert TOKEN not in qr.text and SECRET_PW not in qr.text
+        qjs = qjs_r.text
+        for forbidden in ("innerHTML", "localStorage", "eval(", "insertAdjacentHTML", ".style."):
+            assert forbidden not in qjs
+        assert 'src="/dashboard/quant_dashboard.js"' in html
+        assert 'href="/dashboard/quant_dashboard.css"' in html
+        assert "Квант-терминал" in html
         for forbidden in ("innerHTML", "localStorage", "eval(", "insertAdjacentHTML", ".style."):
             assert forbidden not in js
         for must_text in ("Журнал решений агента", "Ежедневный отчёт по торговому дню"):

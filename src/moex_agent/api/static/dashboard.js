@@ -3560,7 +3560,8 @@
       scenarios: ["tab-btn-scenarios", "tab-panel-scenarios"],
       outcomes: ["tab-btn-outcomes", "tab-panel-outcomes"],
       signals: ["tab-btn-signals", "tab-panel-signals"],
-      trades: ["tab-btn-trades", "tab-panel-trades"]
+      trades: ["tab-btn-trades", "tab-panel-trades"],
+      quant: ["tab-btn-quant", "tab-panel-quant"]
     };
     if (!tabs[tabName]) tabName = "scenarios";
     state.activeTab = tabName;
@@ -3576,6 +3577,9 @@
       else panel.classList.add("hidden");
     });
     if (tabName === "signals") renderChart();
+    if (tabName === "quant") {
+      try { document.dispatchEvent(new window.CustomEvent("moex:quant-activate")); } catch (e) { /* CustomEvent unsupported */ }
+    }
   }
 
   function ksModeRu(mode) {
@@ -4950,6 +4954,9 @@
       }
       await loadScenarios({ fromAuto: true });
       await loadStrategyTrio();
+      if (state.activeTab === "quant") {
+        try { document.dispatchEvent(new window.CustomEvent("moex:quant-refresh")); } catch (e) { /* ignore */ }
+      }
       $("last-auto-refresh").textContent = "Обновлено в " + fmtTimeShortMsk(new Date().toISOString()) + " МСК (авто 30 с)";
     } catch (e) {
       // Individual loaders render their own honest error states; timer keeps working.
@@ -5354,10 +5361,12 @@
         ensureBarsForSelected();
       });
     });
-    ["scenarios", "outcomes", "signals", "trades"].forEach(function (tabKey) {
-      $("tab-btn-" + tabKey).addEventListener("click", function () {
-        switchTab(tabKey);
-      });
+    ["scenarios", "outcomes", "signals", "trades", "quant"].forEach(function (tabKey) {
+      if ($("tab-btn-" + tabKey)) {
+        $("tab-btn-" + tabKey).addEventListener("click", function () {
+          switchTab(tabKey);
+        });
+      }
     });
     $("scenario-filter-author").addEventListener("change", function () {
       state.scenarioFilterAuthor = $("scenario-filter-author").value;

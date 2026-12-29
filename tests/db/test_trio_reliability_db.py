@@ -471,5 +471,61 @@ async def _run_short_long_analytics(db_url: str) -> None:
             account_id=long_acc, cycle_id=UUID(str(l_items[0]["cycle_id"]))
         )
         assert det_l is not None and det_l["reconciliation"]["reconciles"] is True
+
+        # INCIDENT_RESOLUTION position+cash paired adjustment closes remaining -80 short cleanly
+        inc_id = uuid4()
+        tr_adj = f"incident-adj-{uuid4().hex[:24]}"
+        adj_entry_id = uuid4()
+        now_adj = t_base + timedelta(minutes=10)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO reconcile_incidents (incident_id, account_id, kind, severity,"
+                    " expected, observed, status, detected_at, trace_id)"
+                    " VALUES (:i, :a, 'POSITION_MISMATCH', 'CRITICAL', '{}'::jsonb, '{}'::jsonb,"
+                    " 'OPEN', :ts, :tr)"
+                ),
+                {"i": inc_id, "a": short_acc, "ts": now_adj, "tr": tr_adj},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO position_ledger (entry_id, account_id, instrument_uid,"
+                    " fill_id, qty_lots_delta, trade_ts, settlement_date, entry_type, incident_id, trace_id)"
+                    " VALUES (:e, :a, :u, NULL, 80, :ts, '2026-12-28', 'INCIDENT_RESOLUTION', :inc, :tr)"
+                ),
+                {
+                    "e": adj_entry_id,
+                    "a": short_acc,
+                    "u": uid,
+                    "ts": now_adj,
+                    "inc": inc_id,
+                    "tr": tr_adj,
+                },
+            )
+            # principal = -80 lots * 10 shares * 41.10 = -32880.00 RUB cash for BUY cover 80 lots
+            conn.execute(
+                text(
+                    "INSERT INTO cash_ledger (entry_id, account_id, entry_type, amount_rub,"
+                    " settlement_date, effective_ts, ref_fill_id, trace_id)"
+                    " VALUES (:ce, :a, 'TRADE_PRINCIPAL', :amt, '2026-12-28', :ts, NULL, :tr)"
+                ),
+                {
+                    "ce": uuid4(),
+                    "a": short_acc,
+                    "amt": Decimal("80") * Decimal("10") * Decimal("-41.10"),
+                    "ts": now_adj,
+                    "tr": tr_adj,
+                },
+            )
+
+        pf3 = await svc.get_portfolio(account_id=short_acc)
+        assert pf3["positions"]["open_items"] == []
+        assert pf3["positions"]["open_positions_count"] == 0
+        lst = await svc.list_trades(account_id=short_acc, limit=10, status="CLOSED")
+        closed_items = lst.get("items") or lst.get("trades") or lst.get("cycles") or []
+        assert closed_items, f"no closed items in {list(lst.keys())}"
+        cyc_id = UUID(str(closed_items[0]["cycle_id"]))
+        det_adj = await svc.get_trade_detail(account_id=short_acc, cycle_id=cyc_id)
+        assert det_adj is not None and det_adj["reconciliation"]["reconciles"] is True
     finally:
         engine.dispose()

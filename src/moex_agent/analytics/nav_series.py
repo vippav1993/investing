@@ -214,7 +214,9 @@ def build_unitized_nav_series(
         raise NavSeriesError("RISK_FREE_RATE_INVALID")
 
     ordered_dates = sorted(set(valuation_dates))
-    non_trade_rows = [p for p in position_items if p.entry_type != "TRADE"]
+    non_trade_rows = [
+        p for p in position_items if p.entry_type not in ("TRADE", "INCIDENT_RESOLUTION")
+    ]
     if non_trade_rows:
         raise NavSeriesError(
             "NON_TRADE_POSITION_POSTINGS_UNSUPPORTED", non_trade_rows[0].instrument_uid

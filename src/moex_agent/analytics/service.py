@@ -197,7 +197,8 @@ _POSITION_LEDGER_CHECK_SQL = """
 SELECT
     instrument_uid,
     COALESCE(SUM(qty_lots_delta) FILTER (WHERE entry_type = 'TRADE'), 0)::bigint AS trade_lots,
-    COUNT(*) FILTER (WHERE entry_type <> 'TRADE')::bigint AS non_trade_rows
+    COALESCE(SUM(qty_lots_delta) FILTER (WHERE entry_type = 'INCIDENT_RESOLUTION'), 0)::bigint AS incident_adj_lots,
+    COUNT(*) FILTER (WHERE entry_type NOT IN ('TRADE', 'INCIDENT_RESOLUTION'))::bigint AS non_trade_rows
 FROM position_ledger
 WHERE account_id = :account_id
 GROUP BY instrument_uid
@@ -1930,13 +1931,103 @@ class PostgresAnalyticsService:
     def _load_account_cycles(
         self, conn: Connection, account_id: str, as_of: datetime
     ) -> list[LogicalTrade]:
-        fills = [
+        raw_real_fills = [
             _row_to_fill(r)
             for r in conn.execute(
                 text(_FILLS_FOR_ACCOUNT_SQL), {"account_id": account_id}
             ).mappings()
         ]
-        order_uuids = sorted({f.order_uuid for f in fills}, key=str)
+        pl_rows = conn.execute(
+            text(_POSITION_LEDGER_CHECK_SQL), {"account_id": account_id}
+        ).mappings()
+        pl_map: dict[str, tuple[int, int, int]] = {}
+        for r in pl_rows:
+            pl_map[str(r["instrument_uid"])] = (
+                int(r["trade_lots"]),
+                int(r["incident_adj_lots"]),
+                int(r["non_trade_rows"]),
+            )
+
+        real_fills_net: dict[str, int] = {}
+        for fill in raw_real_fills:
+            delta = fill.qty_lots if fill.side == "BUY" else -fill.qty_lots
+            real_fills_net[fill.instrument_uid] = real_fills_net.get(fill.instrument_uid, 0) + delta
+
+        total_pl_net: dict[str, int] = {}
+        for uid in sorted(set(real_fills_net) | set(pl_map)):
+            trade_lots, incident_adj_lots, non_trade_rows = pl_map.get(uid, (0, 0, 0))
+            if non_trade_rows > 0:
+                raise RegistryDataError("NON_TRADE_POSITION_POSTINGS_UNSUPPORTED", uid)
+            if real_fills_net.get(uid, 0) != trade_lots:
+                raise RegistryDataError("POSITION_LEDGER_MISMATCH", uid)
+            total_pl_net[uid] = trade_lots + incident_adj_lots
+
+        adj_db_rows = [
+            dict(r)
+            for r in conn.execute(
+                text(
+                    "SELECT pl.entry_id, pl.instrument_uid, pl.qty_lots_delta, pl.trade_ts,"
+                    " pl.settlement_date, pl.trace_id, c.amount_rub AS cash_principal"
+                    " FROM position_ledger pl"
+                    " JOIN cash_ledger c ON c.account_id = pl.account_id"
+                    " AND c.trace_id = pl.trace_id AND c.entry_type = 'TRADE_PRINCIPAL'"
+                    " AND c.ref_fill_id IS NULL"
+                    " WHERE pl.account_id = :account_id AND pl.entry_type = 'INCIDENT_RESOLUTION'"
+                    " ORDER BY pl.trade_ts ASC, pl.entry_id ASC"
+                ),
+                {"account_id": account_id},
+            ).mappings()
+        ]
+        adj_fills: list[FillRecord] = []
+        if adj_db_rows:
+            lot_by_uid: dict[str, int] = {}
+            meta_by_uid: dict[str, tuple[str, str]] = {}
+            last_order_by_uid: dict[str, UUID] = {}
+            max_real_seq = 0
+            for f in sorted(raw_real_fills, key=lambda x: (x.trade_ts, x.ingest_seq)):
+                if f.lot_size is not None:
+                    lot_by_uid[f.instrument_uid] = int(f.lot_size)
+                meta_by_uid[f.instrument_uid] = (f.ticker, f.class_code)
+                last_order_by_uid[f.instrument_uid] = f.order_uuid
+                max_real_seq = max(max_real_seq, int(f.ingest_seq))
+
+            seen_traces: set[str] = set()
+            for idx, ar in enumerate(adj_db_rows):
+                tr_id = str(ar["trace_id"])
+                if tr_id in seen_traces:
+                    raise RegistryDataError("INCIDENT_RESOLUTION_TRACE_DUPLICATE", tr_id)
+                seen_traces.add(tr_id)
+                uid = str(ar["instrument_uid"])
+                qty_delta = int(ar["qty_lots_delta"])
+                if uid not in lot_by_uid or qty_delta == 0 or ar["cash_principal"] is None:
+                    raise RegistryDataError("INCIDENT_RESOLUTION_LOT_OR_PRINCIPAL_MISSING", uid)
+                ls = lot_by_uid[uid]
+                principal_abs = abs(_as_decimal(ar["cash_principal"]))
+                qty_lots = abs(qty_delta)
+                price = principal_abs / Decimal(qty_lots * ls)
+                ticker, cc = meta_by_uid.get(uid, ("ADJ", "TQBR"))
+                adj_fills.append(
+                    FillRecord(
+                        fill_id=_as_uuid(ar["entry_id"]),
+                        account_id=account_id,
+                        trade_id=f"incident-resolution:{_as_uuid(ar['entry_id'])}",
+                        order_uuid=last_order_by_uid.get(uid, _as_uuid(ar["entry_id"])),
+                        instrument_uid=uid,
+                        ticker=ticker,
+                        class_code=cc,
+                        side="BUY" if qty_delta > 0 else "SELL",
+                        qty_lots=qty_lots,
+                        price=price,
+                        commission_rub=Decimal("0"),
+                        currency="RUB",
+                        trade_ts=ar["trade_ts"],
+                        settlement_date=ar["settlement_date"],
+                        ingest_seq=max_real_seq + idx + 1,
+                        lot_size=ls,
+                    )
+                )
+        all_raw_fills = raw_real_fills + adj_fills
+        order_uuids = sorted({f.order_uuid for f in all_raw_fills}, key=str)
         order_level_fees: dict[UUID, Decimal] = {}
         if order_uuids:
             note_to_order: dict[str, UUID] = {
@@ -1954,28 +2045,7 @@ class PostgresAnalyticsService:
                 ou = note_to_order.get(str(fr["note"]))
                 if ou is not None:
                     order_level_fees[ou] = _as_decimal(fr["fee_total"])
-            fills = allocate_order_commissions_to_fills(fills, order_level_fees)
-        pl_rows = conn.execute(
-            text(_POSITION_LEDGER_CHECK_SQL), {"account_id": account_id}
-        ).mappings()
-        pl_map: dict[str, tuple[int, int]] = {}
-        for r in pl_rows:
-            pl_map[str(r["instrument_uid"])] = (
-                int(r["trade_lots"]),
-                int(r["non_trade_rows"]),
-            )
-
-        fills_net: dict[str, int] = {}
-        for fill in fills:
-            delta = fill.qty_lots if fill.side == "BUY" else -fill.qty_lots
-            fills_net[fill.instrument_uid] = fills_net.get(fill.instrument_uid, 0) + delta
-
-        for uid in sorted(set(fills_net) | set(pl_map)):
-            trade_lots, non_trade_rows = pl_map.get(uid, (0, 0))
-            if non_trade_rows > 0:
-                raise RegistryDataError("NON_TRADE_POSITION_POSTINGS_UNSUPPORTED", uid)
-            if fills_net.get(uid, 0) != trade_lots:
-                raise RegistryDataError("POSITION_LEDGER_MISMATCH", uid)
+        fills = allocate_order_commissions_to_fills(all_raw_fills, order_level_fees)
 
         prelim = build_logical_trades(
             fills,
@@ -1991,12 +2061,17 @@ class PostgresAnalyticsService:
             as_of=as_of,
             mark_stale_after_seconds=self.mark_stale_after_seconds,
         )
+        open_sum_by_uid: dict[str, int] = {}
         for trade in trades:
-            expected_open = trade.open_lots if trade.status == "OPEN" else 0
-            if trade.status == "OPEN" and trade.open_lots != fills_net.get(trade.instrument_uid, 0):
+            if trade.status == "CLOSED" and trade.open_lots != 0:
                 raise RegistryDataError("POSITION_LEDGER_MISMATCH", trade.instrument_uid)
-            if trade.status == "CLOSED" and expected_open != 0:
-                raise RegistryDataError("POSITION_LEDGER_MISMATCH", trade.instrument_uid)
+            if trade.status == "OPEN":
+                open_sum_by_uid[trade.instrument_uid] = (
+                    open_sum_by_uid.get(trade.instrument_uid, 0) + trade.open_lots
+                )
+        for uid in set(total_pl_net) | set(open_sum_by_uid):
+            if open_sum_by_uid.get(uid, 0) != total_pl_net.get(uid, 0):
+                raise RegistryDataError("POSITION_LEDGER_MISMATCH", uid)
         return trades
 
     def _load_marks(
@@ -2175,6 +2250,7 @@ class PostgresAnalyticsService:
                     conn.execute(
                         text(
                             "SELECT * FROM position_ledger WHERE fill_id IN :fill_ids"
+                            " OR entry_id IN :fill_ids"
                             " ORDER BY trade_ts ASC, entry_id ASC"
                         ).bindparams(bindparam("fill_ids", expanding=True)),
                         {"fill_ids": fill_ids},
@@ -2189,6 +2265,10 @@ class PostgresAnalyticsService:
                             "SELECT * FROM cash_ledger WHERE ref_fill_id IN :fill_ids"
                             " OR (entry_type = 'COMMISSION' AND ref_fill_id IS NULL"
                             " AND note IN :comm_notes)"
+                            " OR (entry_type = 'TRADE_PRINCIPAL' AND ref_fill_id IS NULL"
+                            " AND trace_id IN (SELECT trace_id FROM position_ledger"
+                            " WHERE entry_id IN :fill_ids"
+                            " AND entry_type = 'INCIDENT_RESOLUTION'))"
                             " ORDER BY ingest_seq ASC"
                         ).bindparams(
                             bindparam("fill_ids", expanding=True),

@@ -968,12 +968,12 @@ def test_trade_registry_fails_closed_on_missing_params_nontrade_and_oversell(
             assert r_after_backfill.status_code == 200, r_after_backfill.text
             assert r_after_backfill.json()["total"] == 1
 
-            # 2. SELL on zero long position -> OVERSELL_OR_SHORT_UNSUPPORTED (short is OFF).
+            # 2. SELL on zero position -> SHORT cycle allowed (two-sided analytics, ADR-0023).
             r_short = client.get(
                 "/internal/v1/analytics/trades?account_id=ACC-SELL", headers=headers
             )
-            assert r_short.status_code == 503
-            assert r_short.json()["detail"]["reason_code"] == ("OVERSELL_OR_SHORT_UNSUPPORTED")
+            assert r_short.status_code == 200 and "SHORT" in r_short.text
+            assert pg_databases["app_password"] not in r_short.text
 
             # 3. Non-trade position_ledger postings are never silently ignored.
             with app_engine.begin() as conn:

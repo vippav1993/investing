@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -132,7 +133,9 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_ctx = sub.add_parser("context", help="Build JSON briefing from real PostgreSQL data")
-    p_ctx.add_argument("--out", default="data/runtime/quant_context_latest.json")
+    p_ctx.add_argument(
+        "--out", default=str(Path(tempfile.gettempdir()) / "quant_context_latest.json")
+    )
     p_ctx.add_argument("--stdout", action="store_true")
 
     for name in ("propose", "candidate"):
@@ -242,5 +245,19 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    except Exception as exc:
+        # Do not print raw str(exc): DB/driver errors can contain credentials in DSNs.
+        print(
+            json.dumps(
+                {"ok": False, "code": "INTERNAL_ERROR", "error_type": type(exc).__name__},
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
     finally:
         engine.dispose()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

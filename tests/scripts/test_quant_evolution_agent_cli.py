@@ -105,3 +105,45 @@ def test_paper_window_guard_boundaries() -> None:
     assert is_paper_trading_window_msk(datetime(2026, 12, 30, 16, 16, tzinfo=UTC)) is False
     # Saturday is weekend -> guard does not block weekend batch runs
     assert is_paper_trading_window_msk(datetime(2027, 1, 2, 10, 0, tzinfo=UTC)) is False
+
+
+def test_cli_real_subprocess_main_entrypoint_without_db_url() -> None:
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    env = {k: v for k, v in os.environ.items() if k != "DATABASE_URL"}
+    p = subprocess.run(
+        [sys.executable, str(root / "scripts" / "quant_evolution_agent_cli.py"), "context"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+        check=False,
+    )
+    assert p.returncode == 2
+    err = json.loads(p.stderr.strip().splitlines()[-1])
+    assert err == {"ok": False, "error": "DATABASE_URL not set"}
+    assert "Traceback" not in p.stderr
+
+
+def test_cli_context_default_out_goes_to_system_tempdir(monkeypatch, tmp_path, capsys) -> None:
+    import tempfile
+    from pathlib import Path
+
+    class _DummyEngine:
+        def dispose(self) -> None:
+            return None
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:p@localhost/db")
+    monkeypatch.setattr(cli, "create_engine", lambda *a, **k: _DummyEngine())
+    monkeypatch.setattr(cli, "build_agent_context", lambda engine: {"ok": True, "briefing": 1})
+    rc = cli.main(["context"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out.strip())
+    expected = Path(tempfile.gettempdir()) / "quant_context_latest.json"
+    assert Path(out["path"]) == expected
+    assert expected.read_text(encoding="utf-8").startswith("{")
+    expected.unlink(missing_ok=True)

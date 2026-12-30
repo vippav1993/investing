@@ -1436,7 +1436,7 @@ uv run pytest -m "not integration" -q
   - `risk_limit_change` кнопкой **не применяется никогда**: только ручная правка `config/risk_limits.yaml` с `assert_config_change_permitted` и `HumanAdrApproval` + ADR;
   - одобрение фиксируется в журнале и **не применяется к живой торговле автоматически** (размер позиций, веса, риск-бюджеты, множители `SizeMult`/`risk_budget_scale`, стопы и TTL L2 в ядро не передаются). В реестр «Правки, которые реально сработали» запись попадает только после явного `mark-deployed` и оценивается на порогах 20/50/100 циклов.
 - **CLI для исследовательского агента** (`scripts/quant_evolution_agent_cli.py`, без сети и без ордеров):
-  - `python scripts/quant_evolution_agent_cli.py context --out context.json` — снимок контекста (состояние счетов, стратегии, метрики, открытые заявки, `N_trials`, Change Budget);
+  - `python scripts/quant_evolution_agent_cli.py context --out /tmp/context.json` (в контейнере `/app` read-only, поэтому путь `/tmp/...` или `--stdout`; по умолчанию файл пишется в системный temp-каталог) — снимок контекста (состояние счетов, стратегии, метрики, открытые заявки, `N_trials`, Change Budget);
   - `python scripts/quant_evolution_agent_cli.py propose --file proposal.json` / `candidate --file candidate.json` — регистрация заявки или кандидата от `source="AGENT_API"` (stdout — только JSON, при ошибке код выхода != 0 и JSON с `code`/`message_ru` без traceback).
   - Промпт для разбора `config/kimi_jobs/quant_research_prompt_v3_ru.md` подготовлен, но **на автоматический cron не поставлен** — существующие задания Kimi 09:53 и 19:43 МСК не менялись.
 

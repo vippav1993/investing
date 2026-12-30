@@ -4928,8 +4928,8 @@
           tr.appendChild(el("td", null, p.stop_price ? fmtDecShort(p.stop_price, 4) : "н/д"));
           const tdPlan = el("td");
           if (p.planned_exit_price) {
-            tdPlan.title = (p.planned_exit_rule_ru || "Уровень планового выхода FLAT") + ". Уровень динамический (пересчёт на каждом закрытом 5m баре), не фиксированный тейк-профит. Заявка уходит лимитом RiskKernel по стакану в момент закрытия.";
-            tdPlan.appendChild(el("div", null, fmtDecShort(p.planned_exit_price, 4)));
+            tdPlan.title = (p.planned_exit_rule_ru || "Оценка лимита закрывающей заявки") + " Защитный стоп в колонке «Стоп» закрывает позицию автоматически.";
+            tdPlan.appendChild(el("div", null, fmtDecShort(p.planned_exit_price, 5)));
             if (p.planned_exit_basis_ru) tdPlan.appendChild(el("div", "muted", String(p.planned_exit_basis_ru)));
           } else {
             tdPlan.textContent = "—";
@@ -4941,7 +4941,7 @@
       }
       tbl.appendChild(tb);
       card.appendChild(tbl);
-      card.appendChild(el("p", "scope-note", "План закрытия — уровень цены, при пересечении которого на закрытии 5m бара срабатывает плановый выход стратегии (сигнал FLAT → ваша кнопка L2): S1 — SMA20, S2 — min/max 10 предыдущих баров, S3 — цель SMA20 (у S3 есть ещё выход при ADX>30 и тайм-стоп). Это динамический ориентир, а не фиксированный тейк-профит; лимит закрывающей заявки RiskKernel считает по стакану в момент выхода. Защитный стоп действует автоматически по колонке «Стоп»."));
+      card.appendChild(el("p", "scope-note", "План закрытия — оценка лимитной цены закрывающей заявки от текущего марка: закрытие лонга — продажа с лимитом чуть ниже марка (SELL), закрытие шорта — покупка с лимитом чуть выше марка (BUY) с допуском проскальзывания RiskKernel сессии. Лимит защищает от глубокого проскальзывания: в момент закрытия он считается по bid/ask стакана, а сделка в песочнице обычно исполняется около рыночной цены (у марка). Выход — по вашему клику на L2-карточку FLAT либо автоматически по стопу из колонки «Стоп»; фиксированного тейк-профита у S1–S3 нет."));
       card.appendChild(el("p", "scope-note", "Счёт песочницы: " + s.account_id));
       wrap.appendChild(card);
     });

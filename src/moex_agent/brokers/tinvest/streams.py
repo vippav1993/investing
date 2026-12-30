@@ -740,12 +740,11 @@ class PostgresOrderStreamIngestor:
                     {"acc": order_account, "n": note},
                 ).scalar_one()
                 already = -Decimal(str(posted_raw))
-                delta = (reported_total - already).quantize(Decimal("0.01"))
-                if delta <= 0:
+                rep_q = reported_total.quantize(Decimal("0.000000001"))
+                delta = (rep_q - already).quantize(Decimal("0.000000001"))
+                if delta == 0:
                     return Decimal("0")
-                entry_id = deterministic_cash_entry_id(
-                    f"{note}:{format(reported_total.quantize(Decimal('0.01')), 'f')}"
-                )
+                entry_id = deterministic_cash_entry_id(f"{note}:{format(rep_q, 'f')}")
                 ins = conn.execute(
                     text(
                         "INSERT INTO cash_ledger ("

@@ -391,7 +391,7 @@ async def _run_short_long_analytics(db_url: str) -> None:
                 reported_total=fee,
                 effective_ts=t_base + timedelta(seconds=3),
             )
-            assert delta == fee.quantize(Decimal("0.01"))
+            assert delta == fee
             # Idempotent repeat -> no second charge
             assert await ingestor.post_commission_delta_for_order(
                 order_account=account_id,

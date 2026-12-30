@@ -476,6 +476,7 @@ class TrioOrchestrator:
             raise ValueError("health_snapshot_interval_seconds must be > 0")
         self.health_snapshot_interval_seconds = health_snapshot_interval_seconds
         self._commission_sync_posted_total = 0
+        self._commission_sem = asyncio.Semaphore(3)
         self.engine = engine
         self.transport = transport
         self.accounts_config = accounts_config
@@ -714,6 +715,18 @@ class TrioOrchestrator:
                     "synced": False,
                     "reason": "local cash_ledger already populated (restart safe)",
                 }
+
+            try:
+                pre_sync_n = await self._commission_sync_for_account(
+                    ingestor, b.account_id, self._get_commission_sem()
+                )
+                self._commission_sync_posted_total += pre_sync_n
+            except Exception as exc:
+                logger.warning(
+                    "pre-reconcile commission sync failed for %s (%s)",
+                    b.strategy_id,
+                    type(exc).__name__,
+                )
 
             rec_runner = PeriodicReconcileRunner(
                 self.engine,
@@ -1048,22 +1061,29 @@ class TrioOrchestrator:
             out.append((r[0], str(r[1]), eff_ts))
         return out
 
-    async def _commission_sync_once(self) -> int:
-        sem = asyncio.Semaphore(3)
+    def _get_commission_sem(self) -> asyncio.Semaphore:
+        sem = getattr(self, "_commission_sem", None)
+        if sem is None:
+            sem = asyncio.Semaphore(3)
+            self._commission_sem = sem
+        return sem
 
-        async def _sync_one(
-            rt: _StrategySlot,
-            order_uuid: Any,
-            exchange_order_id: str,
-            eff_ts: Any,
-        ) -> int:
+    async def _commission_sync_for_account(
+        self,
+        ingestor: Any,
+        account_id: str,
+        sem: asyncio.Semaphore,
+    ) -> int:
+        rows = await asyncio.to_thread(self._recent_filled_orders_sync, account_id)
+
+        async def _sync_one(order_uuid: Any, exchange_order_id: str, eff_ts: Any) -> int:
             try:
                 async with sem:
                     st = await self.transport.unary(
                         service="tinkoff.public.invest.api.contract.v1.SandboxService",
                         method="GetSandboxOrderState",
                         request=orders_pb2.GetOrderStateRequest(
-                            account_id=rt.binding.account_id,
+                            account_id=account_id,
                             order_id=exchange_order_id,
                             order_id_type=orders_pb2.ORDER_ID_TYPE_EXCHANGE,
                         ),
@@ -1075,25 +1095,32 @@ class TrioOrchestrator:
                 comm = money_value_to_decimal(st.executed_commission)
                 if comm <= 0:
                     return 0
-                delta = await rt.ingestor.post_commission_delta_for_order(
-                    order_account=rt.binding.account_id,
+                delta = await ingestor.post_commission_delta_for_order(
+                    order_account=account_id,
                     order_uuid=order_uuid,
                     reported_total=comm,
                     effective_ts=eff_ts,
                 )
-                return 1 if delta > 0 else 0
+                # Count posted corrections whether positive debit delta or negative correction delta
+                return 1 if delta != 0 else 0
             except Exception as exc:
                 logger.debug("commission sync GetSandboxOrderState failed (%s)", type(exc).__name__)
                 return 0
 
-        coros = []
-        for rt in self.slots:
-            rows = await asyncio.to_thread(self._recent_filled_orders_sync, rt.binding.account_id)
-            for order_uuid, exchange_order_id, eff_ts in rows:
-                coros.append(_sync_one(rt, order_uuid, exchange_order_id, eff_ts))
-        if not coros:
+        results = await asyncio.gather(*[_sync_one(ou, ex, ts) for ou, ex, ts in rows])
+        return sum(results)
+
+    async def _commission_sync_once(self) -> int:
+        if not self.slots:
             return 0
-        results = await asyncio.gather(*coros)
+        results = await asyncio.gather(
+            *[
+                self._commission_sync_for_account(
+                    rt.ingestor, rt.binding.account_id, self._get_commission_sem()
+                )
+                for rt in self.slots
+            ]
+        )
         posted_count = sum(results)
         self._commission_sync_posted_total += posted_count
         return posted_count

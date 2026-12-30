@@ -27,10 +27,10 @@ Verified against pinned proto contracts AND live T-Invest Sandbox RPC responses 
 - Missing order on T-Invest Sandbox answers gRPC `NOT_FOUND` with business code `50005` (measured live
   for both `ORDER_ID_TYPE_REQUEST` and `ORDER_ID_TYPE_EXCHANGE`). Only that exact signal counts as proven
   absence; other RPC/network errors never terminate or alter local orders.
-- `FILLED` orders whose local `fills` quantity is below `orders.qty_lots` (e.g. synchronous PostOrder FILLED
-  outcome before stream fills arrived, or shutdown race) are ALSO included in the candidate set and healed
-  from verified broker state/trades without altering their terminal status (missing fills + exact commission
-  delta are ingested idempotently via `record_fill`).
+- Recently updated `FILLED` orders (default last 60 min — the restart/shutdown race window) whose local
+  `fills` quantity is below `orders.qty_lots` (e.g. synchronous PostOrder FILLED outcome before stream fills
+  arrived, or shutdown race) are ALSO included in the candidate set and healed from verified broker
+  state/trades without altering their terminal status. Older historical FILLED rows are out of scope.
 - Ingest is delegated to `PostgresOrderStreamIngestor` with `source_seq=None` (never disturbs live stream
   `StreamSeqGate` watermarks), `authoritative_exchange_id=True` (exchange `order_id` from verified unary
   `GetOrderState` is a confirmed exchange ID, not a stream provisional first-frame ID) and verified
@@ -278,13 +278,19 @@ class TInvestOrderRecovery:
         operations_cursor_method: str = "GetSandboxOperationsByCursor",
         operations_method: str = "GetSandboxOperations",
         operations_lookback_hours: float = 24.0,
+        filled_missing_lookback_minutes: float = 60.0,
         canonical_id_for: Mapping[str, str] | None = None,
     ) -> None:
         if timeout_s <= 0 or not_found_grace_seconds < 0 or grace_poll_interval_seconds < 0:
             raise ValueError(
                 "Recovery timeout/grace/interval values must be non-negative and timeout > 0"
             )
-        if max_grace_polls < 0 or max_orders_per_run < 1 or operations_lookback_hours <= 0:
+        if (
+            max_grace_polls < 0
+            or max_orders_per_run < 1
+            or operations_lookback_hours <= 0
+            or filled_missing_lookback_minutes <= 0
+        ):
             raise ValueError(
                 "max_grace_polls >= 0, max_orders_per_run >= 1, operations_lookback_hours > 0 required"
             )
@@ -306,6 +312,7 @@ class TInvestOrderRecovery:
         self.operations_cursor_method = operations_cursor_method
         self.operations_method = operations_method
         self.operations_lookback_hours = float(operations_lookback_hours)
+        self.filled_missing_lookback_minutes = float(filled_missing_lookback_minutes)
         self._canon_id = dict(canonical_id_for) if canonical_id_for is not None else {}
 
     async def recover_non_terminal(
@@ -322,7 +329,7 @@ class TInvestOrderRecovery:
             raise ValueError("ems and executor are both required when cancel_open_orders=True")
 
         started_at = ensure_utc(self.clock.now())
-        filled_since = started_at - timedelta(hours=self.operations_lookback_hours)
+        filled_since = started_at - timedelta(minutes=self.filled_missing_lookback_minutes)
         rows = await asyncio.to_thread(self._load_open_rows_sync, account_id, filled_since)
         ops_cache: dict[str, list[orders_pb2.OrderTrade]] | None = None
 
@@ -961,7 +968,7 @@ class TInvestOrderRecovery:
             sql = (
                 self._select_sql() + " WHERE o.account_id = :acc AND ("  # noqa: S608 - static SQL, bound params
                 " o.status NOT IN ('FILLED','CANCELED','REJECTED','EXPIRED')"
-                " OR (o.status = 'FILLED' AND o.created_at >= :filled_since"
+                " OR (o.status = 'FILLED' AND o.updated_at >= :filled_since"
                 " AND COALESCE((SELECT SUM(f.qty_lots) FROM fills f WHERE f.order_uuid = o.order_uuid), 0)"
                 " < o.qty_lots))"
                 " ORDER BY CASE WHEN o.status = 'FILLED' THEN 1 ELSE 0 END ASC,"

@@ -8,14 +8,21 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, time, timedelta
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-import yaml
 from sqlalchemy import bindparam, text
 from sqlalchemy.engine import Connection
+
+from moex_agent.strategies.features import prior_donchian_high, prior_donchian_low, sma_series
+from moex_agent.strategies.top100_trio import (
+    BollingerRsiParams,
+    DonchianRvolParams,
+    TrendPullbackParams,
+    build_trio_strategies,
+)
 
 ZERO = Decimal("0")
 ONE_HUNDRED = Decimal("100")
@@ -275,60 +282,15 @@ def _uid_meta_and_lots(
     return meta, params
 
 
-def _tick_at(params: Sequence[Mapping[str, Any]], uid: str, ts: datetime) -> Decimal:
-    best: Decimal | None = None
-    for p in params:
-        if (
-            p["uid"] == uid
-            and p["vf"] <= ts
-            and (p["vt"] is None or ts < p["vt"])
-            and p.get("tick") is not None
-            and _d(p["tick"]) > 0
-        ):
-            best = _d(p["tick"])
-    if best is not None:
-        return best
-    for p in params:
-        if p["uid"] == uid and p.get("tick") is not None and _d(p["tick"]) > 0:
-            return _d(p["tick"])
-    return Decimal("0.01")
+_TRIO_PARAMS_BY_ID: dict[str, Any] = {
+    str(st.params.strategy_id): st.params for st in build_trio_strategies()
+}
 
 
-def close_limit_session_profile_name(dt_utc: datetime) -> str:
-    """Mirror of brokers.tinvest.broker_contour.session_profile_at_msk (pure stdlib)."""
-    local = dt_utc.astimezone(ZoneInfo("Europe/Moscow"))
-    if local.weekday() >= 5:
-        return "weekend"
-    secs = local.hour * 3600 + local.minute * 60 + local.second
-    if 25200 <= secs < 36000:
-        return "morning"
-    if 36000 <= secs < 67200:
-        return "main"
-    return "evening"
-
-
-def max_slippage_bps_by_profile() -> dict[str, Decimal]:
-    """Read session max_slippage_bps from config/risk_limits.yaml without importing risk.*."""
-    fallback = {
-        "morning": Decimal("40"),
-        "main": Decimal("25"),
-        "evening": Decimal("40"),
-        "weekend": Decimal("60"),
-    }
-    root = Path(__file__).resolve().parents[3]
-    cfg_file = root / "config" / "risk_limits.yaml"
-    if not cfg_file.is_file():
-        return fallback
-    try:
-        raw = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
-        sp = raw.get("session_profiles") or {}
-        out: dict[str, Decimal] = {}
-        for name, vals in sp.items():
-            if isinstance(vals, dict) and vals.get("max_slippage_bps") is not None:
-                out[str(name)] = Decimal(str(vals["max_slippage_bps"]))
-        return {**fallback, **out}
-    except Exception:
-        return fallback
+def _price4(val: Any) -> str:
+    if val is None:
+        return "н/д"
+    return _price_short(_d(val).quantize(Decimal("0.0001")))
 
 
 def _lot_at(params: Sequence[Mapping[str, Any]], uid: str, ts: datetime) -> int:
@@ -356,48 +318,150 @@ def _positions_at(conn: Connection, account_id: str, cutoff: datetime) -> dict[s
     return {str(r[0]): int(r[1]) for r in rows}
 
 
-def estimate_close_limit_price(
-    mark_price: Decimal | None,
-    qty_lots: int,
-    *,
-    tick: Decimal,
-    max_slippage_bps: Decimal,
-) -> dict[str, Any]:
-    """Estimated limit price of a CLOSE order if closed now at mark (RiskKernel._limit_price rules).
+def _bar_ts_utc(val: Any) -> datetime | None:
+    if not isinstance(val, datetime) or val.tzinfo is None or val.utcoffset() is None:
+        return None
+    return val.astimezone(UTC)
 
-    Mirrors risk.kernel.RiskKernel._limit_price for FLAT signals (max/min_entry_price are None):
-    - closing LONG (SELL): ceil_to_tick(mark * (1 - slippage_bps/10000))
-    - closing SHORT (BUY): floor_to_tick(mark * (1 + slippage_bps/10000))
-    Tick is never coarsened. Pure Decimal math, read-only.
+
+def compute_strategy_exit_level(
+    strategy_id: str,
+    qty_lots: int,
+    bars: Sequence[Mapping[str, Any]],
+    *,
+    as_of: datetime,
+    bars_history_used: int = 120,
+) -> dict[str, Any]:
+    """Current price trigger/target level of the strategy's exit rule (pure Decimal, read-only).
+
+    Mirrors exact formulas in top100_trio on the same PIT-clean closed 5m bar window:
+    - S1 (TrendPullback): SMA(exit_sma_window=20) of closes; LONG exits on close < SMA20, SHORT on close > SMA20.
+    - S2 (DonchianRvol): min(low) / max(high) of exit_lookback=10 prior bars (excluding the last closed bar);
+      LONG exits on close < prior low channel, SHORT on close > prior high channel.
+    - S3 (BollingerRsiReversion): SMA(bb_window=20) target `mid` including last bar;
+      LONG target close >= mid, SHORT target close <= mid (plus ADX>30 / time-stop exits).
     """
-    if mark_price is None or mark_price <= 0 or tick <= 0:
+    as_of_utc = as_of.astimezone(UTC)
+    merged: dict[datetime, Mapping[str, Any]] = {}
+    for b in bars:
+        if b.get("is_stale"):
+            continue
+        st = _bar_ts_utc(b.get("start_ts"))
+        en = _bar_ts_utc(b.get("end_ts"))
+        av = _bar_ts_utc(b.get("available_ts"))
+        if st is None or en is None or av is None:
+            continue
+        if en <= as_of_utc and av <= as_of_utc:
+            merged[st] = b
+    ordered = [merged[k] for k in sorted(merged)][-max(1, int(bars_history_used)) :]
+
+    p = _TRIO_PARAMS_BY_ID.get(strategy_id)
+    if p is None:
         return {
             "price": None,
             "basis_ru": None,
-            "rule_ru": "Цена марка или шаг цены недоступны — оценка лимита закрытия невозможна",
+            "trigger_met": False,
+            "rule_ru": "Неизвестный strategy_id трио — уровень выхода не рассчитывается.",
         }
-    slip_frac = max_slippage_bps / Decimal("10000")
-    if qty_lots > 0:
-        desired = mark_price * (Decimal("1") - slip_frac)
-        limit = (desired / tick).to_integral_value(rounding=ROUND_CEILING) * tick
-        side_ru = "лимит SELL"
+    min_bars = int(p.min_bars)
+    if len(ordered) < min_bars:
+        return {
+            "price": None,
+            "basis_ru": None,
+            "trigger_met": False,
+            "rule_ru": f"Недостаточно закрытых 5m баров ({len(ordered)} из {min_bars}) для расчёта уровня выхода стратегии.",
+        }
+
+    closes = [_d(b["close"]) for b in ordered]
+    highs = [_d(b["high"]) for b in ordered]
+    lows = [_d(b["low"]) for b in ordered]
+    idx = len(closes) - 1
+    last_close = closes[idx]
+    is_long = qty_lots > 0
+    side_txt = "LONG" if is_long else "SHORT"
+    common_tail = (
+        " Уровень динамический и пересчитывается на каждом новом закрытом 5m баре (не фиксированная лимитная заявка). "
+        "Закрытие по этому сигналу выполняется после нажатия L2-карточки в Telegram (TTL 180 с). "
+        "Колонка «Стоп» закрывает позицию автоматически и сразу, без кнопки."
+    )
+
+    if isinstance(p, TrendPullbackParams):
+        sma_val = sma_series(closes, p.exit_sma_window)[-1]
+        if sma_val is None or sma_val <= 0:
+            return {
+                "price": None,
+                "basis_ru": None,
+                "trigger_met": False,
+                "rule_ru": "SMA20 не рассчитана по доступным барам.",
+            }
+        level = sma_val
+        trigger_met = (last_close < level) if is_long else (last_close > level)
+        basis = f"SMA{p.exit_sma_window}"
+        cmp_txt = "ниже" if is_long else "выше"
         rule = (
-            f"Оценка лимита закрывающей заявки на продажу (закрытие LONG) от марка: марк × (1 − {max_slippage_bps} б.п.), "
-            "округление вверх до шага цены. Это лимит-защита от проскальзывания, а не цена гарантированной сделки: "
-            "в момент закрытия RiskKernel пересчитает лимит по bid стакана."
+            f"Плановый выход S1 (тренд-откат): сигнал закрытия {side_txt} формируется при закрытии 5m бара {cmp_txt} "
+            f"{basis} ({_price4(level)} ₽; последнее закрытие 5m — {_price4(last_close)} ₽). "
+            f"Дополнительный выход — тайм-стоп после {p.max_hold_bars} баров (~2 ч) удержания; фиксированного тейк-профита нет."
+            + common_tail
+        )
+    elif isinstance(p, DonchianRvolParams):
+        if idx < p.exit_lookback:
+            return {
+                "price": None,
+                "basis_ru": None,
+                "trigger_met": False,
+                "rule_ru": "Недостаточно баров для канала Дончиана выхода.",
+            }
+        if is_long:
+            level = prior_donchian_low(lows, idx, p.exit_lookback)
+            basis = f"канал low {p.exit_lookback}"
+            cond_desc = f"ниже минимума low {p.exit_lookback} предыдущих баров (без последнего закрытого бара)"
+            trigger_met = last_close < level
+        else:
+            level = prior_donchian_high(highs, idx, p.exit_lookback)
+            basis = f"канал high {p.exit_lookback}"
+            cond_desc = f"выше максимума high {p.exit_lookback} предыдущих баров (без последнего закрытого бара)"
+            trigger_met = last_close > level
+        rule = (
+            f"Плановый выход S2 (Дончиан): сигнал закрытия {side_txt} формируется при закрытии 5m бара {cond_desc} = "
+            f"{_price4(level)} ₽ (последнее закрытие 5m — {_price4(last_close)} ₽). "
+            f"Дополнительный выход — тайм-стоп после {p.max_hold_bars} баров (~3 ч) удержания; фиксированного тейк-профита нет."
+            + common_tail
+        )
+    elif isinstance(p, BollingerRsiParams):
+        if idx + 1 < p.bb_window:
+            return {
+                "price": None,
+                "basis_ru": None,
+                "trigger_met": False,
+                "rule_ru": "Недостаточно баров для SMA20 Боллинджера.",
+            }
+        win = closes[idx - p.bb_window + 1 : idx + 1]
+        level = sum(win, Decimal("0")) / Decimal(len(win))
+        basis = f"цель SMA{p.bb_window}"
+        trigger_met = (last_close >= level) if is_long else (last_close <= level)
+        cmp_txt = ">= (достигла или выше)" if is_long else "<= (достигла или ниже)"
+        rule = (
+            f"Цель закрытия S3 (возврат к средней): сигнал закрытия {side_txt} по цели формируется при закрытии 5m бара "
+            f"{cmp_txt} средней SMA({p.bb_window}) = {_price4(level)} ₽ (последнее закрытие 5m — {_price4(last_close)} ₽). "
+            f"Другие выходы S3: ADX > {p.adx_trend_break} (выход из боковика) или тайм-стоп {p.max_hold_bars} баров (~80 мин); "
+            "фиксированного тейк-профита нет." + common_tail
         )
     else:
-        desired = mark_price * (Decimal("1") + slip_frac)
-        limit = (desired / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
-        side_ru = "лимит BUY"
-        rule = (
-            f"Оценка лимита закрывающей заявки на покупку (закрытие SHORT) от марка: марк × (1 + {max_slippage_bps} б.п.), "
-            "округление вниз до шага цены. Это лимит-защита от проскальзывания, а не цена гарантированной сделки: "
-            "в момент закрытия RiskKernel пересчитает лимит по ask стакана."
-        )
-    if limit <= 0:
-        return {"price": None, "basis_ru": None, "rule_ru": "Расчётный лимит <= 0"}
-    return {"price": format(limit, "f"), "basis_ru": side_ru, "rule_ru": rule}
+        return {
+            "price": None,
+            "basis_ru": None,
+            "trigger_met": False,
+            "rule_ru": "Тип параметров стратегии не поддерживается.",
+        }
+
+    return {
+        "price": format(level, "f"),
+        "basis_ru": basis,
+        "trigger_met": trigger_met,
+        "last_bar_close": format(last_close, "f"),
+        "rule_ru": rule,
+    }
 
 
 def _mark_price(conn: Connection, account_id: str, uid: str, cutoff: datetime) -> Decimal | None:
@@ -540,12 +604,10 @@ def build_strategy_trio_report(
         day_pnl = eq_end - eq_start - ext_flow_day
         total_pnl = eq_end - ext_flow_all
 
-        # Attach protective stop and estimated close-order limit (RiskKernel _limit_price from mark) to positions.
-        prof_name = close_limit_session_profile_name(now)
-        slip_map = max_slippage_bps_by_profile()
-        max_slip_bps = slip_map.get(prof_name, Decimal("25"))
+        # Attach protective stop and strategy exit trigger/target level to open positions.
+        cut_bars = min(day_end_capped, now)
         for pd_row in pos_detail:
-            uid = pd_row["instrument_uid"]
+            uid = str(pd_row["instrument_uid"])
             st_row = conn.execute(
                 text(
                     "SELECT s.invalidation_price FROM order_intents oi"
@@ -560,16 +622,52 @@ def build_strategy_trio_report(
             pd_row["stop_price"] = (
                 format(_d(st_row[0]), "f") if st_row is not None and st_row[0] is not None else None
             )
-            mark_d = _d(pd_row["mark_price"]) if pd_row.get("mark_price") is not None else None
-            pe_info = estimate_close_limit_price(
-                mark_d,
-                int(pd_row["qty_lots"]),
-                tick=_tick_at(params, uid, day_end_capped),
-                max_slippage_bps=max_slip_bps,
+            bar_rows = (
+                conn.execute(
+                    text(
+                        "SELECT start_ts, end_ts, available_ts, open, high, low, close, is_stale"
+                        " FROM bars WHERE instrument_uid = :u AND timeframe = '5m' AND is_stale = FALSE"
+                        " AND end_ts <= :cut AND available_ts <= :cut"
+                        " ORDER BY start_ts DESC, available_ts DESC LIMIT 120"
+                    ),
+                    {"u": uid, "cut": cut_bars},
+                )
+                .mappings()
+                .all()
             )
+            pe_info = compute_strategy_exit_level(
+                sid,
+                int(pd_row["qty_lots"]),
+                [dict(r) for r in bar_rows],
+                as_of=cut_bars,
+            )
+            fl_row = conn.execute(
+                text(
+                    "SELECT ref_price, valid_until FROM signals"
+                    " WHERE strategy_id = :s AND instrument_uid = :u AND direction = 'FLAT'"
+                    " AND code_version <> 'autostop-trio-v1' AND valid_until > :now"
+                    " ORDER BY generated_at DESC LIMIT 1"
+                ),
+                {"s": sid, "u": uid, "now": now},
+            ).first()
+            signal_active = fl_row is not None
             pd_row["planned_exit_price"] = pe_info["price"]
             pd_row["planned_exit_basis_ru"] = pe_info["basis_ru"]
-            pd_row["planned_exit_rule_ru"] = pe_info["rule_ru"] + f" Профиль сессии: {prof_name}."
+            pd_row["planned_exit_trigger_met"] = bool(pe_info["trigger_met"])
+            pd_row["close_signal_active"] = signal_active
+            active_note = ""
+            if signal_active and fl_row is not None:
+                vu = fl_row[1]
+                vu_msk = (
+                    vu.astimezone(ZoneInfo("Europe/Moscow")).strftime("%H:%M")
+                    if isinstance(vu, datetime)
+                    else ""
+                )
+                active_note = (
+                    f" Сейчас уже действует сигнал закрытия (FLAT, до {vu_msk} МСК): если L2-карточка пришла в Telegram —"
+                    " закрытие по её кнопке; если карточки нет, она могла не пройти лимит частоты отправки карточек или риск-фильтр."
+                )
+            pd_row["planned_exit_rule_ru"] = str(pe_info["rule_ru"]) + active_note
         long_open = sum(1 for p in pos_detail if int(p["qty_lots"]) > 0)
         short_open = sum(1 for p in pos_detail if int(p["qty_lots"]) < 0)
 
@@ -765,7 +863,7 @@ def build_strategy_trio_report(
 def build_trio_telegram_digest_ru(report: Mapping[str, Any]) -> str:
     lines = [
         f"ТРИ СТРАТЕГИИ ТОП-100 — отчёт песочницы за {report.get('report_date', '')} (МСК)",
-        "Торговля только в песочнице Т-Инвест. Открытие/закрытие по сигналу — кнопка L2 (60 с); стопы — автоматически.",
+        "Торговля только в песочнице Т-Инвест. Открытие/закрытие по сигналу — кнопка L2 (180 с); стопы — автоматически.",
     ]
     uni = report.get("universe") if isinstance(report.get("universe"), Mapping) else {}
     if uni:
@@ -829,8 +927,13 @@ def build_trio_telegram_digest_ru(report: Mapping[str, Any]) -> str:
             continue
         for p in op[:6]:
             if isinstance(p, Mapping):
+                plan_txt = (
+                    f" · план закр. {_price4(p.get('planned_exit_price'))} ({p.get('planned_exit_basis_ru')})"
+                    if p.get("planned_exit_price")
+                    else ""
+                )
                 pos_lines.append(
-                    f"  · {p.get('ticker')} {p.get('side_ru')} {p.get('qty_lots')} л. · марк {p.get('mark_price') or 'н/д'} ₽ · стоп {p.get('stop_price') or 'н/д'} ({str(s.get('strategy_id'))[:18]}…)"
+                    f"  · {p.get('ticker')} {p.get('side_ru')} {p.get('qty_lots')} л. · марк {_price4(p.get('mark_price'))} ₽ · стоп {_price4(p.get('stop_price'))}{plan_txt} ({str(s.get('strategy_id'))[:18]}…)"
                 )
     lines.append("")
     if pos_lines:
@@ -879,7 +982,7 @@ def render_trio_markdown_ru(report: Mapping[str, Any]) -> str:
                 f"- Сигналы дня: `{s.get('signals_day')}`; L2 карточки дня: `{s.get('l2_cards_day')}`; всего: `{s.get('l2_cards_total')}`",
                 f"- Автостопов: день {s.get('auto_stops_day')}, всего {s.get('auto_stops_total')}. Топ кодов отказа риска: `{s.get('top_risk_reject_codes_day')}`",
                 "",
-                "| Тикер | Сторона | Лоты | Лот шт. | Цена марка | Стоимость (знак) ₽ | Стоп | План закрытия (оценка лимита заявки) |",
+                "| Тикер | Сторона | Лоты | Лот шт. | Цена марка | Стоимость (знак) ₽ | Стоп (авто) | План закрытия (уровень выхода стратегии) |",
                 "|---|---|---:|---:|---:|---:|---:|---:|",
             ]
         )
@@ -890,21 +993,22 @@ def render_trio_markdown_ru(report: Mapping[str, Any]) -> str:
         for p in op:
             if isinstance(p, Mapping):
                 pe_px = (
-                    _price_short(p.get("planned_exit_price"))
+                    _price4(p.get("planned_exit_price"))
                     + (
                         f" ({p.get('planned_exit_basis_ru')})"
                         if p.get("planned_exit_basis_ru")
                         else ""
                     )
+                    + (" — сигнал выхода активен" if p.get("close_signal_active") else "")
                     if p.get("planned_exit_price")
                     else "н/д"
                 )
                 lines.append(
-                    f"| {p.get('ticker')} ({p.get('class_code')}) | {p.get('side_ru')} | {p.get('qty_lots')} | {p.get('lot_size')} | {_price_short(p.get('mark_price'))} | {p.get('market_value_signed_rub')} | {_price_short(p.get('stop_price'))} | {pe_px} |"
+                    f"| {p.get('ticker')} ({p.get('class_code')}) | {p.get('side_ru')} | {p.get('qty_lots')} | {p.get('lot_size')} | {_price_short(p.get('mark_price'))} | {p.get('market_value_signed_rub')} | {_price4(p.get('stop_price'))} | {pe_px} |"
                 )
         lines.append("")
     lines.append(
-        "План закрытия — оценочный лимит закрывающей заявки от цены марка по допуску проскальзывания RiskKernel профиля сессии; в момент выхода лимит пересчитывается по bid/ask стакана. Выход — по сигналу FLAT после клика L2 либо автоматически по стопу («Стоп»), фиксированного тейк-профита у S1–S3 нет."
+        "План закрытия — текущий ценовой триггер/цель выхода стратегии по закрытым 5m барам (пересчитывается каждый бар): S1 — SMA20 (лонг закрывается при закрытии 5m ниже SMA20, шорт — выше), S2 — канал 10 предыдущих баров (лонг — ниже min low, шорт — выше max high), S3 — цель возврата к средней SMA20 (лонг — >= SMA20, шорт — <=). Выход по этому сигналу — после клика L2 в Telegram (TTL 180 с). «Стоп» закрывает автоматически сразу. Дополнительно действуют тайм-стопы удержания (S1 24, S2 36, S3 16 баров) и выход S3 при ADX>30; фиксированного тейк-профита у текущих правил S1–S3 нет."
     )
     return "\n".join(lines) + "\n"
 

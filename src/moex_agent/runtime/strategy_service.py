@@ -288,12 +288,13 @@ class StrategyEngineService:
             new_bars = [merged[k] for k in sorted(merged)][-self.max_bars_history :]
             snap = await asyncio.to_thread(self._read_portfolio_snapshot_sync)
             pos_lots = snap.positions_lots.get(uid, 0)
-            opened_at = snap.episode_starts.get(uid)
-            if pos_lots != 0 and opened_at is None and new_bars:
-                opened_at = new_bars[0].available_ts
+            opened_at_raw = snap.episode_starts.get(uid) if pos_lots != 0 else None
+            opened_at = opened_at_raw.astimezone(UTC) if opened_at_raw is not None else None
+            if pos_lots != 0 and opened_at is None:
+                opened_at = self.start_time
             bars_held = (
-                sum(1 for b in new_bars if opened_at is not None and b.available_ts > opened_at)
-                if opened_at is not None
+                sum(1 for b in new_bars if opened_at is not None and b.end_ts > opened_at)
+                if pos_lots != 0 and opened_at is not None
                 else 0
             )
             marks = dict(self._marks)
@@ -309,7 +310,7 @@ class StrategyEngineService:
                 adjustments=[],
                 position=PositionContext(
                     qty_lots=pos_lots,
-                    opened_at=opened_at if pos_lots != 0 else None,
+                    opened_at=opened_at,
                     stop_price=None,
                     bars_held=bars_held if pos_lots != 0 else 0,
                 ),

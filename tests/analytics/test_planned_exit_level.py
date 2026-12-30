@@ -2,92 +2,238 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from pathlib import Path
-from types import SimpleNamespace
-from uuid import uuid4
+from typing import Any
 
-from moex_agent.analytics.strategy_trio_report import (
-    close_limit_session_profile_name,
-    estimate_close_limit_price,
-    max_slippage_bps_by_profile,
+from moex_agent.analytics.strategy_trio_report import compute_strategy_exit_level
+from moex_agent.core.messages import BarEvent
+from moex_agent.core.signal import Direction
+from moex_agent.strategies.baseline import PositionContext
+from moex_agent.strategies.top100_trio import (
+    BollingerRsiReversionStrategy,
+    DonchianRvolBreakoutStrategy,
+    TrendPullbackStrategy,
 )
-from moex_agent.brokers.tinvest.broker_contour import session_profile_at_msk
-from moex_agent.core.enums import OrderSide
-from moex_agent.risk.kernel import RiskKernel
-from moex_agent.risk.limits import load_risk_limits
+
+UID = "uid-exit-level-unit"
+T0 = datetime(2026, 12, 30, 8, 0, 0, tzinfo=UTC)
 
 
-def test_session_profile_matches_live_classifier() -> None:
-    base = datetime(2026, 12, 28, 0, 0, tzinfo=UTC)  # Monday 03:00 MSK
-    for mins in range(0, 7 * 24 * 60, 17):
-        dt = base + timedelta(minutes=mins)
-        assert close_limit_session_profile_name(dt) == session_profile_at_msk(dt).value
-    # Exact boundaries in UTC (MSK-3): 04:00 UTC = 07:00 MSK, 07:00 UTC = 10:00 MSK, 15:40 UTC = 18:40 MSK
-    for ts in [
-        "2026-12-28T03:59:59+00:00",
-        "2026-12-28T04:00:00+00:00",
-        "2026-12-28T07:00:00+00:00",
-        "2026-12-28T15:40:00+00:00",
-    ]:
-        dt = datetime.fromisoformat(ts)
-        assert close_limit_session_profile_name(dt) == session_profile_at_msk(dt).value
+def _mk_bars(closes: list[Decimal], *, vols: list[int] | None = None) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for i, c in enumerate(closes):
+        st = T0 + timedelta(minutes=5 * i)
+        en = st + timedelta(minutes=5)
+        hi = c + Decimal("0.30")
+        lo = c - Decimal("0.30")
+        if i > 0:
+            pc = closes[i - 1]
+            hi = max(hi, pc + Decimal("0.05"))
+            lo = min(lo, pc - Decimal("0.05"))
+        v = vols[i] if vols is not None else 5000
+        out.append(
+            {
+                "start_ts": st,
+                "end_ts": en,
+                "available_ts": en + timedelta(seconds=8),
+                "open": c,
+                "high": hi,
+                "low": lo,
+                "close": c,
+                "volume_lots": v,
+                "is_stale": False,
+            }
+        )
+    return out
 
 
-def test_slippage_yaml_values_loaded() -> None:
-    m = max_slippage_bps_by_profile()
-    assert m["main"] == Decimal("25")
-    assert (
-        m["morning"] == Decimal("40")
-        and m["evening"] == Decimal("40")
-        and m["weekend"] == Decimal("60")
+def _with_last_close(bars: list[dict[str, Any]], close: Decimal) -> list[dict[str, Any]]:
+    out = [dict(b) for b in bars]
+    last = dict(out[-1])
+    last["open"] = close
+    last["close"] = close
+    last["high"] = close + Decimal("0.30")
+    last["low"] = close - Decimal("0.30")
+    out[-1] = last
+    return out
+
+
+def _base_closes() -> list[Decimal]:
+    out: list[Decimal] = []
+    for i in range(80):
+        wave = Decimal((i % 7) - 3) * Decimal("0.18") + Decimal(i % 3) * Decimal("0.07")
+        out.append(Decimal("100") + wave)
+    return out
+
+
+def _eval_signal(strategy: Any, bars: list[dict[str, Any]], qty: int, as_of: datetime) -> Any:
+    events = [
+        BarEvent(
+            instrument_uid=UID,
+            ticker="TST",
+            class_code="TQBR",
+            timeframe="5m",
+            start_ts=b["start_ts"],
+            end_ts=b["end_ts"],
+            open=b["open"],
+            high=b["high"],
+            low=b["low"],
+            close=b["close"],
+            volume_lots=b["volume_lots"],
+            is_stale=b["is_stale"],
+            available_ts=b["available_ts"],
+            trace_id=f"trace-{i:08d}",
+            recv_ts=b["available_ts"],
+            mono_ns=(i + 1) * 1_000_000,
+            stream_id="unit-bars",
+            ingest_seq=i + 1,
+        )
+        for i, b in enumerate(bars)
+    ]
+    return strategy.evaluate(
+        instrument_uid=UID,
+        ticker="TST",
+        class_code="TQBR",
+        bars=events,
+        adjustments=[],
+        position=PositionContext(qty_lots=qty, opened_at=events[-1].end_ts, bars_held=1),
+        now=as_of,
+        risk_budget_rub=Decimal("10000"),
+        code_version="exit-level-test-v1",
+        evidence_refs=["bar:1"],
     )
 
 
-def test_estimate_matches_real_risk_kernel_limit_price() -> None:
-    limits = load_risk_limits(Path(__file__).resolve().parents[2] / "config" / "risk_limits.yaml")
-    kernel = RiskKernel(limits)
+def test_s1_sma20_level_matches_real_strategy_exit_reason() -> None:
+    strat = TrendPullbackStrategy()
+    sid = strat.params.strategy_id
+    base = _mk_bars(_base_closes())
+    as_of = base[-1]["available_ts"] + timedelta(seconds=1)
 
-    for mark_s, tick_s, qty_sell, qty_buy in [
-        ("2415.0", "0.5", 20, -20),
-        ("35.74", "0.01", 1399, -1399),
-        ("935.2", "0.2", 53, -53),
-        ("0.19765", "0.00001", 100, -100),
-        ("128.7", "0.05", 10, -10),
-    ]:
-        mark = Decimal(mark_s)
-        tick = Decimal(tick_s)
-        bps = Decimal("25")
-        # For SELL (close LONG) RiskKernel uses bid_price -> set bid=mark; for BUY uses ask_price -> set ask=mark
-        for side, bid, ask, qty_pos in (
-            (OrderSide.SELL, mark, mark + tick * 2, qty_sell),
-            (OrderSide.BUY, mark - tick * 2, mark, qty_buy),
-        ):
-            ref = bid if side == OrderSide.SELL else ask
-            r = estimate_close_limit_price(ref, qty_pos, tick=tick, max_slippage_bps=bps)
-            fake_signal = SimpleNamespace(
-                max_entry_price=None, min_entry_price=None, direction="FLAT"
-            )
-            fake_ctx = SimpleNamespace(
-                quote=SimpleNamespace(bid_price=bid, ask_price=ask, session_profile="main"),
-                instrument=SimpleNamespace(tick=tick, limit_up=None, limit_down=None),
-            )
-            expected = kernel._limit_price(fake_signal, fake_ctx, side)  # type: ignore[arg-type]
-            assert expected is not None
-            assert Decimal(r["price"]) == expected, (mark_s, tick_s, side, r, expected)
-            assert expected / tick == (expected / tick).to_integral_value()
+    for qty in (10, -10):
+        info = compute_strategy_exit_level(sid, qty, base, as_of=as_of)
+        closes = [b["close"] for b in base]
+        expected_sma = sum(closes[-20:], Decimal("0")) / Decimal(20)
+        assert info["price"] is not None
+        assert Decimal(info["price"]) == expected_sma
+        assert info["basis_ru"] == "SMA20"
+
+        # Force last close below level for LONG (or above for SHORT) -> trigger_met True AND strategy emits FLAT with SMA reason.
+        forced_trig_close = (
+            (expected_sma - Decimal("3.0")) if qty > 0 else (expected_sma + Decimal("3.0"))
+        )
+        b_trig = _with_last_close(base, forced_trig_close)
+        info_t = compute_strategy_exit_level(sid, qty, b_trig, as_of=as_of)
+        assert info_t["trigger_met"] is True
+        sig_t = _eval_signal(strat, b_trig, qty, as_of)
+        assert sig_t is not None and sig_t.direction == Direction.FLAT
+        assert "SMA(" in sig_t.invalidation_note
+
+        # Force last close on the non-trigger side of SMA -> level trigger not met.
+        trig_sma = Decimal(info_t["price"])
+        not_trig_close = (trig_sma + Decimal("5.0")) if qty > 0 else (trig_sma - Decimal("5.0"))
+        b_not = _with_last_close(base, not_trig_close)
+        info_n = compute_strategy_exit_level(sid, qty, b_not, as_of=as_of)
+        assert info_n["trigger_met"] is False
+        sig_n = _eval_signal(strat, b_not, qty, as_of)
+        if sig_n is not None:
+            assert "SMA(" not in sig_n.invalidation_note
 
 
-def test_unavailable_mark_gives_honest_none() -> None:
-    assert (
-        estimate_close_limit_price(None, 10, tick=Decimal("0.01"), max_slippage_bps=Decimal("25"))[
-            "price"
-        ]
-        is None
-    )
-    assert (
-        estimate_close_limit_price(
-            Decimal("0"), 10, tick=Decimal("0.01"), max_slippage_bps=Decimal("25")
-        )["price"]
-        is None
-    )
-    _ = uuid4()
+def test_s2_channel_excludes_last_bar_and_matches_real_strategy() -> None:
+    strat = DonchianRvolBreakoutStrategy()
+    sid = strat.params.strategy_id
+    base = _mk_bars(_base_closes())
+    as_of = base[-1]["available_ts"] + timedelta(seconds=1)
+
+    for qty in (25, -25):
+        info = compute_strategy_exit_level(sid, qty, base, as_of=as_of)
+        assert info["price"] is not None
+        if qty > 0:
+            exp = min(b["low"] for b in base[-11:-1])
+            assert Decimal(info["price"]) == exp
+            assert info["basis_ru"] == "канал low 10"
+        else:
+            exp = max(b["high"] for b in base[-11:-1])
+            assert Decimal(info["price"]) == exp
+            assert info["basis_ru"] == "канал high 10"
+
+        lvl = Decimal(info["price"])
+        # Last bar close beyond channel: S2 channel excludes last bar -> level unchanged and trigger fires in strategy.
+        trig_close = (lvl - Decimal("1.0")) if qty > 0 else (lvl + Decimal("1.0"))
+        b_trig = _with_last_close(base, trig_close)
+        info_t = compute_strategy_exit_level(sid, qty, b_trig, as_of=as_of)
+        assert Decimal(info_t["price"]) == lvl
+        assert info_t["trigger_met"] is True
+        sig_t = _eval_signal(strat, b_trig, qty, as_of)
+        assert sig_t is not None and sig_t.direction == Direction.FLAT
+        assert "пробой" in sig_t.invalidation_note
+
+        not_trig_close = (lvl + Decimal("1.0")) if qty > 0 else (lvl - Decimal("1.0"))
+        b_not = _with_last_close(base, not_trig_close)
+        info_n = compute_strategy_exit_level(sid, qty, b_not, as_of=as_of)
+        assert Decimal(info_n["price"]) == lvl
+        assert info_n["trigger_met"] is False
+        sig_n = _eval_signal(strat, b_not, qty, as_of)
+        if sig_n is not None:
+            assert "пробой" not in sig_n.invalidation_note
+
+
+def test_s3_mean_target_matches_real_strategy() -> None:
+    strat = BollingerRsiReversionStrategy()
+    sid = strat.params.strategy_id
+    base = _mk_bars(_base_closes())
+    as_of = base[-1]["available_ts"] + timedelta(seconds=1)
+
+    for qty in (30, -30):
+        info = compute_strategy_exit_level(sid, qty, base, as_of=as_of)
+        closes = [b["close"] for b in base]
+        expected_mid = sum(closes[-20:], Decimal("0")) / Decimal(20)
+        assert info["price"] is not None
+        assert Decimal(info["price"]) == expected_mid
+        assert info["basis_ru"] == "цель SMA20"
+
+        lvl = expected_mid
+        trig_close = (lvl + Decimal("3.0")) if qty > 0 else (lvl - Decimal("3.0"))
+        b_trig = _with_last_close(base, trig_close)
+        info_t = compute_strategy_exit_level(sid, qty, b_trig, as_of=as_of)
+        assert info_t["trigger_met"] is True
+        sig_t = _eval_signal(strat, b_trig, qty, as_of)
+        assert sig_t is not None and sig_t.direction == Direction.FLAT
+        assert "средней SMA(" in sig_t.invalidation_note
+
+        trig_mid = Decimal(info_t["price"])
+        not_trig_close = (trig_mid - Decimal("3.0")) if qty > 0 else (trig_mid + Decimal("3.0"))
+        b_not = _with_last_close(base, not_trig_close)
+        info_n = compute_strategy_exit_level(sid, qty, b_not, as_of=as_of)
+        assert info_n["trigger_met"] is False
+        sig_n = _eval_signal(strat, b_not, qty, as_of)
+        if sig_n is not None:
+            assert "средней SMA(" not in sig_n.invalidation_note
+
+
+def test_pit_stale_and_future_bars_excluded_and_insufficient_bars() -> None:
+    sid = DonchianRvolBreakoutStrategy().params.strategy_id
+    base = _mk_bars(_base_closes())
+    as_of = base[-1]["end_ts"] + timedelta(seconds=30)
+    clean_info = compute_strategy_exit_level(sid, 10, base, as_of=as_of)
+
+    poison_stale = dict(base[-1])
+    poison_stale["start_ts"] = base[-1]["start_ts"] + timedelta(minutes=5)
+    poison_stale["end_ts"] = base[-1]["end_ts"] + timedelta(minutes=5)
+    poison_stale["available_ts"] = base[-1]["available_ts"] + timedelta(minutes=5)
+    poison_stale["is_stale"] = True
+    poison_stale["low"] = Decimal("0.01")
+
+    future_av = dict(base[-1])
+    future_av["start_ts"] = poison_stale["end_ts"]
+    future_av["end_ts"] = poison_stale["end_ts"] + timedelta(minutes=5)
+    future_av["available_ts"] = as_of + timedelta(minutes=10)
+    future_av["low"] = Decimal("0.02")
+
+    mixed = [*base, poison_stale, future_av]
+    got = compute_strategy_exit_level(sid, 10, mixed, as_of=as_of)
+    assert got["price"] == clean_info["price"]
+
+    few = compute_strategy_exit_level(sid, 10, base[:30], as_of=as_of)
+    assert few["price"] is None
+    assert "Недостаточно" in few["rule_ru"]

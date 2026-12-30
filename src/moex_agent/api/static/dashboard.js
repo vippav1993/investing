@@ -4928,12 +4928,13 @@
           tr.appendChild(el("td", null, p.stop_price ? fmtDecShort(p.stop_price, 4) : "н/д"));
           const tdPlan = el("td");
           if (p.planned_exit_price) {
-            tdPlan.title = (p.planned_exit_rule_ru || "Оценка лимита закрывающей заявки") + " Защитный стоп в колонке «Стоп» закрывает позицию автоматически.";
-            tdPlan.appendChild(el("div", null, fmtDecShort(p.planned_exit_price, 5)));
+            tdPlan.title = p.planned_exit_rule_ru || "Ценовой триггер выхода стратегии";
+            tdPlan.appendChild(el("div", null, fmtDecShort(p.planned_exit_price, 4)));
             if (p.planned_exit_basis_ru) tdPlan.appendChild(el("div", "muted", String(p.planned_exit_basis_ru)));
+            if (p.close_signal_active) tdPlan.appendChild(el("div", "muted", "сигнал выхода активен"));
           } else {
-            tdPlan.textContent = "—";
-            tdPlan.title = p.planned_exit_rule_ru || "Недостаточно закрытых 5m баров для расчёта уровня";
+            tdPlan.textContent = "н/д";
+            tdPlan.title = p.planned_exit_rule_ru || "Уровень выхода временно недоступен";
           }
           tr.appendChild(tdPlan);
           tb.appendChild(tr);
@@ -4941,7 +4942,16 @@
       }
       tbl.appendChild(tb);
       card.appendChild(tbl);
-      card.appendChild(el("p", "scope-note", "План закрытия — оценка лимитной цены закрывающей заявки от текущего марка: закрытие лонга — продажа с лимитом чуть ниже марка (SELL), закрытие шорта — покупка с лимитом чуть выше марка (BUY) с допуском проскальзывания RiskKernel сессии. Лимит защищает от глубокого проскальзывания: в момент закрытия он считается по bid/ask стакана, а сделка в песочнице обычно исполняется около рыночной цены (у марка). Выход — по вашему клику на L2-карточку FLAT либо автоматически по стопу из колонки «Стоп»; фиксированного тейк-профита у S1–S3 нет."));
+      const sidPlan = String(s.strategy_id || "");
+      let planNote = "План закрытия — ценовой триггер выхода стратегии по закрытым 5m барам (обновляется каждые 5 мин). Закрытие по сигналу — после вашего клика на L2-карточке в Telegram (TTL 180 с). «Стоп» закрывает позицию автоматически и сразу, без кнопки.";
+      if (sidPlan.indexOf("trend_pullback") >= 0) {
+        planNote = "План закрытия — уровень SMA20: S1 закрывает LONG, если закрытие 5m бара ниже SMA20, и SHORT — если выше (уровень обновляется каждые 5 мин). Закрытие по сигналу — по кнопке L2 в Telegram (TTL 180 с). «Стоп» закрывает автоматически. Также выход по тайм-стопу 24 бара (~2 ч); фиксированного тейк-профита нет.";
+      } else if (sidPlan.indexOf("donchian") >= 0) {
+        planNote = "План закрытия — граница канала выхода 10 баров (min low 10 предыдущих баров для LONG / max high 10 для SHORT): закрытие 5m за этим уровнем даёт сигнал закрытия, уровень пересчитывается каждые 5 мин. Закрытие по сигналу — по кнопке L2 (TTL 180 с). «Стоп» закрывает автоматически. Также тайм-стоп 36 баров (~3 ч); фиксированного тейк-профита нет.";
+      } else if (sidPlan.indexOf("reversion") >= 0) {
+        planNote = "План закрытия — цель возврата к средней SMA20: S3 закрывает LONG при закрытии 5m >= SMA20 и SHORT при <= SMA20 (уровень обновляется каждые 5 мин). Закрытие по сигналу — по кнопке L2 (TTL 180 с). «Стоп» закрывает автоматически. Также выход при ADX>30 и тайм-стоп 16 баров (~80 мин); фиксированного тейк-профита нет.";
+      }
+      card.appendChild(el("p", "scope-note", planNote));
       card.appendChild(el("p", "scope-note", "Счёт песочницы: " + s.account_id));
       wrap.appendChild(card);
     });

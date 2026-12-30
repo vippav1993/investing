@@ -19,6 +19,10 @@ import yaml
 from sqlalchemy import bindparam, text
 from sqlalchemy.engine import Connection
 
+from moex_agent.analytics.ledger_commissions import (
+    allocate_order_commission_to_fills,
+    load_ledger_order_commissions,
+)
 from moex_agent.analytics.quant_cycles import enrich_cycle
 from moex_agent.analytics.quant_regime import (
     compute_market_regime_from_daily,
@@ -382,9 +386,12 @@ def build_strategy_context(
         .mappings()
         .all()
     )
+    order_comm_map = load_ledger_order_commissions(conn, account_ids=[aid])
+    alloc_fill_rows = allocate_order_commission_to_fills(
+        [dict(r) for r in fill_rows], order_comm_map
+    )
     fills_by_uid: dict[str, list[dict[str, Any]]] = {}
-    for r in fill_rows:
-        d = dict(r)
+    for d in alloc_fill_rows:
         fills_by_uid.setdefault(str(d["instrument_uid"]), []).append(d)
 
     inc_rows = (

@@ -15,6 +15,10 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import bindparam, text
 from sqlalchemy.engine import Connection
 
+from moex_agent.analytics.ledger_commissions import (
+    allocate_order_commission_to_fills,
+    load_ledger_order_commissions,
+)
 from moex_agent.analytics.quant_cycles import (
     PHASE_LABELS_RU,
     session_phase_for,
@@ -712,7 +716,7 @@ def compute_l2_from_parts(
         + f". Стоп: initial stop сигнала (приоритет стопа внутри бара; гэп через стоп — по open бара хуже стопа). "
         "Выход: сигнал стратегии FLAT на закрытии бара / тайм-стоп max_hold_bars стратегии / горизонт сигнала — "
         "исполнение на OPEN следующего бара (не по цене сигнала!). Комиссия "
-        f"{float(avg_comm_bps_side):.3f} б.п. на сторону (средняя по fills). "
+        f"{float(avg_comm_bps_side):.3f} б.п. на сторону (по проводкам COMMISSION леджера на ордера, распределённым на fills). "
         f"Виртуальный ₽ PnL пересчитан на фиксированный начальный риск {money_str(virtual_risk_rub)} ₽ на сделку (сопоставимо с R). "
         f"Циклы без валидного стопа R не учитывают: факт N_r={group_a['n_r']}, модель N_r={group_b['n_r']}."
     )
@@ -1074,6 +1078,10 @@ def load_l2_source_data(
         ).fetchall()
         for lr in ls_rows:
             lot_size_by_uid[str(lr[0])] = int(lr[1])
+        l2_order_comm = load_ledger_order_commissions(conn, order_uuids=order_uuids)
+        fills = allocate_order_commission_to_fills(
+            fills, l2_order_comm, lot_size_by_uid=lot_size_by_uid
+        )
 
         r_rows = conn.execute(
             text(

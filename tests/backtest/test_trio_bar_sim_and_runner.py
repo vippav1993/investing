@@ -332,3 +332,68 @@ def test_poller_ingestion_lag_available_ts_does_not_suppress_signals() -> None:
     assert [c["net_pnl_rub"] for c in r_lag.closed_cycles] == [
         c["net_pnl_rub"] for c in r_base.closed_cycles
     ]
+
+
+def test_run_sim_window_restricts_daily_returns_to_eval_window_without_warmup_zeros() -> None:
+    import scripts.run_trio_backtest as bt
+
+    bars = mk_bars("u1", 240, Decimal("100"))
+    common = {
+        "meta_by_uid": {"u1": ("TEST", "TQBR", 1)},
+        "initial_cash": Decimal("1000000"),
+        "risk_per_trade": Decimal("3000"),
+        "commission_bps": Decimal("4"),
+        "slippage_bps": Decimal("1"),
+        "max_notional_share": Decimal("0.05"),
+        "max_concurrent": 8,
+        "code_version": "test-sim-window-v1",
+    }
+    ev_from = T0 + timedelta(minutes=5 * 120)
+    ev_to = T0 + timedelta(minutes=5 * 239)
+
+    summ_win, cyc_win = bt.run_sim_window(
+        strategy=ScriptedStrategy("cycle"),
+        events_by_uid={"u1": bars},
+        eval_from=ev_from,
+        eval_to=ev_to,
+        **common,
+    )
+    full = run_bar_simulation(
+        strategy=ScriptedStrategy("cycle"),
+        bars_by_uid={"u1": bars},
+        meta_by_uid={"u1": ("TEST", "TQBR", 1)},
+        code_version="test-sim-window-v1",
+        slippage_bps_per_side=Decimal("1"),
+        commission_bps_per_side=Decimal("4"),
+        risk_per_trade_rub=Decimal("3000"),
+        eval_from_ts=ev_from,
+        eval_to_ts=ev_to,
+        close_open_at_end=True,
+    )
+    assert [c["opened_at"] for c in cyc_win] == [c["opened_at"] for c in full.closed_cycles]
+    assert summ_win["daily_nav_points_window"] <= 2
+    assert len(summ_win["daily_returns"]) <= 1
+    assert summ_win["sharpe_periodic"] is None
+
+
+def test_quant_gate_verdict_fails_closed_on_rounded_boundary_probabilities() -> None:
+    import scripts.run_trio_backtest as bt
+
+    from moex_agent.risk.limits import QuantGateThresholds
+
+    th = QuantGateThresholds(
+        version=1,
+        oos_sharpe_min=Decimal("1"),
+        oos_is_ratio_min=Decimal("0.5"),
+        psr_min=Decimal("0.95"),
+        dsr_min=Decimal("0.95"),
+    )
+    is_m = {"sharpe_periodic": "1.5"}
+    oos_m = {"sharpe_periodic": "1.2"}
+    for bad_p in (0.0, 1.0):
+        out = bt._quant_gate_verdict(
+            is_m=is_m, oos_m=oos_m, dsr_oos=0.95, psr_oos=bad_p, thresholds=th
+        )
+        assert out["verdict"] == "REJECTED"
+    good = bt._quant_gate_verdict(is_m=is_m, oos_m=oos_m, dsr_oos=0.96, psr_oos=0.97, thresholds=th)
+    assert good["verdict"] == "ADMITTED"

@@ -45,7 +45,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
+from moex_agent.analytics.ledger_commissions import compute_ledger_commission_bps_per_side
 from moex_agent.analytics.quant_stats import sharpe_psr_dsr
+from moex_agent.analytics.strategy_trio_report import (
+    find_trio_accounts_config,
+    load_trio_bindings_from_config,
+)
 from moex_agent.backtest.experiments import run_registered_experiment
 from moex_agent.backtest.metrics import (
     MetricsInputError,
@@ -58,7 +63,7 @@ from moex_agent.core.audit import canonical_sha256
 from moex_agent.core.audit_store import append_audit_sqlalchemy
 from moex_agent.core.messages import BarEvent
 from moex_agent.risk.limits import QuantGateThresholds, load_quant_gate_thresholds
-from moex_agent.risk.quant_gate import evaluate_quant_gate_metrics
+from moex_agent.risk.quant_gate import QuantGateInputError, evaluate_quant_gate_metrics
 from moex_agent.strategies.protocol import BarStrategy
 from moex_agent.strategies.top100_trio import (
     BollingerRsiParams,
@@ -627,20 +632,36 @@ def _quant_gate_verdict(
 ) -> dict[str, Any]:
     sr_is = _d(is_m["sharpe_periodic"]) if is_m.get("sharpe_periodic") is not None else None
     sr_oos = _d(oos_m["sharpe_periodic"]) if oos_m.get("sharpe_periodic") is not None else None
-    if sr_is is None or sr_oos is None or psr_oos is None or dsr_oos is None:
+    psr_d = _d(psr_oos) if psr_oos is not None else None
+    dsr_d = _d(dsr_oos) if dsr_oos is not None else None
+    prob_ok = (
+        psr_d is not None
+        and dsr_d is not None
+        and Decimal("0") < psr_d < Decimal("1")
+        and Decimal("0") < dsr_d < Decimal("1")
+    )
+    if sr_is is None or sr_oos is None or not prob_ok or psr_d is None or dsr_d is None:
         return {
             "verdict": "REJECTED",
             "rule_codes": ["QUANT_GATE_METRICS_UNAVAILABLE"],
             "oos_is_ratio": None,
-            "thresholds_note_ru": "PSR/DSR/Sharpe не определены (малая выборка или нулевая дисперсия доходностей) — пропуск через Quant Gate запрещён (fail-closed).",
+            "thresholds_note_ru": "PSR/DSR/Sharpe не определены или вышли на границу 0/1 (малая выборка, нулевая дисперсия либо округление вероятности) — пропуск через Quant Gate запрещён (fail-closed).",
         }
-    ev = evaluate_quant_gate_metrics(
-        is_sharpe=sr_is,
-        oos_sharpe=sr_oos,
-        psr=Decimal(str(psr_oos)),
-        dsr=Decimal(str(dsr_oos)),
-        thresholds=thresholds,
-    )
+    try:
+        ev = evaluate_quant_gate_metrics(
+            is_sharpe=sr_is,
+            oos_sharpe=sr_oos,
+            psr=psr_d,
+            dsr=dsr_d,
+            thresholds=thresholds,
+        )
+    except QuantGateInputError as exc:
+        return {
+            "verdict": "REJECTED",
+            "rule_codes": [f"QUANT_GATE_INPUT_REJECTED:{exc.code}"],
+            "oos_is_ratio": None,
+            "thresholds_note_ru": "Ядро Quant Gate отклонило входные параметры — fail-closed без пропуска.",
+        }
     return {
         "verdict": ev.verdict,
         "rule_codes": ev.rule_codes,
@@ -711,6 +732,10 @@ def run_experiment_job(
         "max_position_notional_share": "0.05",
         "max_concurrent_positions": 8,
         "commission_bps_per_side": format(commission_bps, "f"),
+        "commission_source_note_ru": (
+            "Наблюдённая по проводкам COMMISSION в cash_ledger счетов трио (order_stream_exec_comm) "
+            "на оборот их ордеров; фолбэк 4 б.п. только если проводок ещё нет. Не смешивается с fills других тестовых счетов."
+        ),
         "slippage_bps_per_side": format(slippage_bps, "f"),
         "initial_cash_rub": "1000000",
     }
@@ -1107,6 +1132,7 @@ def run_sim_window(
     max_concurrent: int,
     code_version: str,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    tf_delta = timedelta(minutes=5)
     res = run_bar_simulation(
         strategy=strategy,
         bars_by_uid=events_by_uid,
@@ -1120,34 +1146,45 @@ def run_sim_window(
         slippage_bps_per_side=slippage_bps,
         eval_from_ts=eval_from,
         eval_to_ts=eval_to,
+        actions_from_start_ts=eval_from - tf_delta,
         close_open_at_end=True,
     )
-    summ = summarize_sim_result(res.closed_cycles, res.daily_nav)
+    d0 = eval_from.astimezone(MSK).date()
+    d1 = eval_to.astimezone(MSK).date()
+    win_nav = [(d, v) for d, v in res.daily_nav if d0 <= d <= d1]
+    summ = summarize_sim_result(res.closed_cycles, win_nav)
+    summ["daily_nav_points_window"] = len(win_nav)
     return summ, res.closed_cycles
 
 
 def _observed_cost_defaults(engine: Engine) -> tuple[Decimal, Decimal]:
+    """Observed commission bps/side and risk budget ONLY from trio sandbox accounts.
+
+    Commission comes from `cash_ledger` COMMISSION postings (`order_stream_exec_comm:<order_uuid>`)
+    matched to trio order turnover — never from `fills.commission_rub` across unrelated test accounts.
+    """
     comm_bps = Decimal("4")
     risk_pt = Decimal("7500")
+    cfg_path = find_trio_accounts_config()
+    bindings = load_trio_bindings_from_config(cfg_path) if cfg_path is not None else []
+    aids = [str(b["account_id"]) for b in bindings if b.get("account_id")]
+    trio_sids = [str(s.params.strategy_id) for s in build_trio_strategies()]
     with engine.connect() as conn:
-        fr = conn.execute(
-            text(
-                "SELECT COALESCE(SUM(f.commission_rub),0), COALESCE(SUM(f.price*f.qty_lots*COALESCE(p.lot_size,1)),0)"
-                " FROM fills f JOIN LATERAL (SELECT lot_size FROM instrument_params_history ph"
-                " WHERE ph.instrument_uid=f.instrument_uid AND ph.valid_from <= f.trade_ts"
-                " AND (ph.valid_to IS NULL OR f.trade_ts < ph.valid_to) LIMIT 1) p ON TRUE"
-            )
-        ).first()
-        if fr is not None and _d(fr[1]) > 0 and _d(fr[0]) > 0:
-            comm_bps = (_d(fr[0]) / _d(fr[1]) * Decimal("10000")).quantize(Decimal("0.01"))
-        rb = conn.execute(
-            text(
-                "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY risk_budget_rub)"
-                " FROM signals WHERE strategy_id LIKE 'trio_%' AND direction IN ('LONG','SHORT') AND risk_budget_rub > 0"
-            )
-        ).scalar_one_or_none()
-        if rb is not None and _d(rb) > 0:
-            risk_pt = _d(rb).quantize(Decimal("1"))
+        if aids:
+            obs_bps, _meta = compute_ledger_commission_bps_per_side(conn, aids)
+            if obs_bps is not None and obs_bps > 0:
+                comm_bps = obs_bps
+        if trio_sids:
+            rb = conn.execute(
+                text(
+                    "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY risk_budget_rub)"
+                    " FROM signals WHERE strategy_id IN :sids"
+                    " AND direction IN ('LONG','SHORT') AND risk_budget_rub > 0"
+                ).bindparams(bindparam("sids", expanding=True)),
+                {"sids": trio_sids},
+            ).scalar_one_or_none()
+            if rb is not None and _d(rb) > 0:
+                risk_pt = _d(rb).quantize(Decimal("1"))
     return comm_bps, risk_pt
 
 

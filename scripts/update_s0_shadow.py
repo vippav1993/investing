@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
+from moex_agent.analytics.ledger_commissions import compute_ledger_commission_bps_per_side  # noqa: E402
 from moex_agent.analytics.quant_loaders import load_5m_bars_map  # noqa: E402
 from moex_agent.analytics.strategy_trio_report import (  # noqa: E402
     find_trio_accounts_config,
@@ -41,7 +42,7 @@ from moex_agent.core.audit_store import append_audit_sqlalchemy  # noqa: E402
 from moex_agent.core.messages import BarEvent  # noqa: E402
 from moex_agent.strategies.top100_trio import build_trio_strategies  # noqa: E402
 
-S0_CODE_VERSION = "sandbox-s0-frozen-v2"
+S0_CODE_VERSION = "sandbox-s0-frozen-v3"
 S0_SNAPSHOT_EVENT = "quant_s0_shadow_snapshot"
 
 
@@ -167,22 +168,10 @@ def update_s0_snapshot(
             dedup[key] = d
         clean_rows = [dedup[k] for k in sorted(dedup)]
 
-        # Observed average commission bps on trio fills (net of fallback 4 bps when no fills).
-        f_stmt = text(
-            "SELECT COALESCE(SUM(f.commission_rub), 0),"
-            " COALESCE(SUM(f.price * f.qty_lots * COALESCE(p.lot_size, 1)), 0)"
-            " FROM fills f JOIN orders o ON o.order_uuid = f.order_uuid"
-            " JOIN LATERAL (SELECT lot_size FROM instrument_params_history ph"
-            "   WHERE ph.instrument_uid = f.instrument_uid AND ph.valid_from <= f.trade_ts"
-            "   AND (ph.valid_to IS NULL OR f.trade_ts < ph.valid_to) LIMIT 1) p ON TRUE"
-            " WHERE o.account_id IN :aids"
-        ).bindparams(bindparam("aids", expanding=True))
-        f_row = conn.execute(f_stmt, {"aids": [str(b["account_id"]) for b in bindings]}).first()
-        comm_bps = Decimal("4")
-        if f_row is not None and _d(f_row[1]) > 0:
-            obs = _d(f_row[0]) / _d(f_row[1]) * Decimal("10000")
-            if obs > 0:
-                comm_bps = obs.quantize(Decimal("0.01"))
+        comm_bps_raw, _comm_meta = compute_ledger_commission_bps_per_side(
+            conn, [str(b["account_id"]) for b in bindings]
+        )
+        comm_bps = comm_bps_raw if comm_bps_raw is not None else Decimal("4")
 
         risk_pt = risk_per_trade_rub
         if risk_pt is None:

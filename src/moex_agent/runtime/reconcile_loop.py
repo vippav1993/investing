@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -51,7 +52,73 @@ class ReconcileLoopStats(BaseModel):
     clean_runs: int = Field(ge=0)
     incident_runs: int = Field(ge=0)
     broker_unavailable_skips: int = Field(ge=0)
+    inflight_deferred_runs: int = Field(default=0, ge=0)
     last_run_at: str | None = None
+
+
+def decide_cash_inflight_deferral(
+    *,
+    pure_cash_only: bool,
+    unposted_fills_count: int,
+    oldest_unposted_trade_ts: datetime | None,
+    consecutive_count: int,
+    max_consecutive: int,
+    window_seconds: float,
+    now: datetime,
+) -> tuple[bool, str]:
+    """Decide whether a pure CASH_MISMATCH may be deferred as in-flight commission lag.
+
+    Never defers position/order/other findings, never defers without known unposted-commission
+    fills on the account, and always escalates once age > window or consecutive budget exhausted.
+    """
+    if not pure_cash_only:
+        return False, "NON_CASH_OR_MIXED_FINDINGS"
+    if max_consecutive <= 0 or window_seconds <= 0:
+        return False, "DEFERRAL_DISABLED"
+    if unposted_fills_count <= 0 or oldest_unposted_trade_ts is None:
+        return False, "NO_UNPOSTED_COMMISSION_FILLS"
+    oldest = (
+        oldest_unposted_trade_ts.replace(tzinfo=UTC)
+        if oldest_unposted_trade_ts.tzinfo is None
+        else oldest_unposted_trade_ts.astimezone(UTC)
+    )
+    age_s = (now.astimezone(UTC) - oldest).total_seconds()
+    if age_s < -5.0:
+        return False, "UNPOSTED_TIMESTAMP_IN_FUTURE"
+    if age_s > window_seconds:
+        return False, "UNPOSTED_AGE_EXCEEDS_WINDOW"
+    if consecutive_count >= max_consecutive:
+        return False, "MAX_CONSECUTIVE_DEFERRALS_REACHED"
+    return True, "INFLIGHT_UNPOSTED_COMMISSION"
+
+
+def summarize_unposted_commissions(
+    rows: list[tuple[Any, int, Decimal, datetime | None]],
+    *,
+    now: datetime,
+    window_seconds: float,
+) -> dict[str, Any]:
+    """Pick orders with recent fills whose order-stream COMMISSION ledger row is still absent/zero."""
+    unposted_ouuids: list[str] = []
+    unposted_fills = 0
+    oldest_ts: datetime | None = None
+    for ou, cnt, posted, last_ts in rows:
+        if posted > 0 or cnt <= 0 or last_ts is None:
+            continue
+        ts = last_ts.replace(tzinfo=UTC) if last_ts.tzinfo is None else last_ts.astimezone(UTC)
+        age = (now.astimezone(UTC) - ts).total_seconds()
+        if age > window_seconds or age < -5.0:
+            continue
+        unposted_ouuids.append(str(ou))
+        unposted_fills += int(cnt)
+        if oldest_ts is None or ts < oldest_ts:
+            oldest_ts = ts
+    unposted_ouuids.sort()
+    return {
+        "unposted_order_uuids": unposted_ouuids,
+        "unposted_fills_count": unposted_fills,
+        "oldest_unposted_trade_ts": oldest_ts,
+    }
 
 
 class PeriodicReconcileRunner:
@@ -64,7 +131,16 @@ class PeriodicReconcileRunner:
         limits: RiskLimits,
         clock: ClockPort | None = None,
         interval_seconds: float | None = None,
+        max_cash_inflight_deferrals: int = 4,
+        cash_inflight_window_seconds: float = 120.0,
     ) -> None:
+        if max_cash_inflight_deferrals < 0:
+            raise ValueError("max_cash_inflight_deferrals must be >= 0")
+        if cash_inflight_window_seconds < 0:
+            raise ValueError("cash_inflight_window_seconds must be >= 0")
+        self.max_cash_inflight_deferrals = int(max_cash_inflight_deferrals)
+        self.cash_inflight_window_seconds = float(cash_inflight_window_seconds)
+        self._cash_defer_count = 0
         if not account_id.strip():
             raise ValueError("account_id must be non-empty")
         self.engine = engine
@@ -116,6 +192,47 @@ class PeriodicReconcileRunner:
             now=now,
             broker_orders_complete=True,
         )
+        pure_cash_only = not result.is_clean and all(
+            f.kind == "CASH_MISMATCH" for f in result.findings
+        )
+        if pure_cash_only and self.max_cash_inflight_deferrals > 0:
+            uc = internal.get("unposted_comm") or {}
+            oldest = uc.get("oldest_unposted_trade_ts")
+            defer_ok, reason = decide_cash_inflight_deferral(
+                pure_cash_only=True,
+                unposted_fills_count=int(uc.get("unposted_fills_count") or 0),
+                oldest_unposted_trade_ts=oldest if isinstance(oldest, datetime) else None,
+                consecutive_count=self._cash_defer_count,
+                max_consecutive=self.max_cash_inflight_deferrals,
+                window_seconds=self.cash_inflight_window_seconds,
+                now=now,
+            )
+            if defer_ok:
+                self._cash_defer_count += 1
+                self.stats.inflight_deferred_runs += 1
+                self.stats.runs_completed += 1
+                deferral_info = {
+                    "reason_code": reason,
+                    "consecutive_deferral": self._cash_defer_count,
+                    "max_consecutive_deferrals": self.max_cash_inflight_deferrals,
+                    "window_seconds": self.cash_inflight_window_seconds,
+                    "cash_total_ledger_rub": str(internal["cash_total"]),
+                    "cash_free_ledger_rub": str(internal["cash_free"]),
+                    "cash_total_broker_rub": str(b_cash.total_cash_rub),
+                    "cash_free_broker_rub": str(b_cash.free_cash_rub),
+                    "cash_total_diff_rub": str(abs(internal["cash_total"] - b_cash.total_cash_rub)),
+                    "cash_free_diff_rub": str(abs(internal["cash_free"] - b_cash.free_cash_rub)),
+                    "reconcile_cash_tolerance_rub": str(self.limits.reconcile_cash_tolerance_rub),
+                    "unposted_order_uuids": list(uc.get("unposted_order_uuids") or []),
+                    "unposted_fills_count": int(uc.get("unposted_fills_count") or 0),
+                    "oldest_unposted_trade_ts": (
+                        oldest.isoformat() if isinstance(oldest, datetime) else None
+                    ),
+                }
+                await asyncio.to_thread(self._record_cash_inflight_deferral, deferral_info, now)
+                return ReconcileResult(account_id=self.account_id, detected_at=now, findings=())
+
+        self._cash_defer_count = 0
         await asyncio.to_thread(self._persist_result, result)
         self.stats.runs_completed += 1
         if result.is_clean:
@@ -173,6 +290,21 @@ class PeriodicReconcileRunner:
                 ),
                 {"acc": self.account_id},
             ).fetchall()
+            unposted_rows = conn.execute(
+                text(
+                    "SELECT f.order_uuid, COUNT(*)::int AS n_fills,"
+                    " COALESCE(("
+                    "   SELECT -SUM(cl.amount_rub) FROM cash_ledger cl"
+                    "   WHERE cl.entry_type = 'COMMISSION'"
+                    "   AND cl.note = ('order_stream_exec_comm:' || f.order_uuid::text)"
+                    " ), 0) AS posted_comm,"
+                    " MAX(f.trade_ts) AS last_ts"
+                    " FROM fills f WHERE f.account_id = :acc"
+                    " AND f.trade_ts >= now() - (:win * interval '1 second')"
+                    " GROUP BY f.order_uuid"
+                ),
+                {"acc": self.account_id, "win": self.cash_inflight_window_seconds},
+            ).fetchall()
         orders = [
             InternalOrderState(
                 order_uuid=r[0],
@@ -192,6 +324,11 @@ class PeriodicReconcileRunner:
             "cash_total": cash_total,
             "cash_free": cash_total - reserved,
             "orders": orders,
+            "unposted_comm": summarize_unposted_commissions(
+                [(r[0], int(r[1]), Decimal(str(r[2])), r[3]) for r in unposted_rows],
+                now=ensure_utc(self.clock.now()),
+                window_seconds=self.cash_inflight_window_seconds,
+            ),
         }
 
     def _persist_result(self, result: ReconcileResult) -> None:
@@ -207,6 +344,30 @@ class PeriodicReconcileRunner:
             self._core.persist(driver_conn, result, actor="periodic-reconcile")
         finally:
             raw.close()
+
+    def _record_cash_inflight_deferral(self, info: dict[str, Any], now: datetime) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(text(WAL_SYNCHRONOUS_COMMIT_SQL))
+            append_audit_sqlalchemy(
+                conn,
+                event_type="reconcile_cash_inflight_commission_deferred",
+                actor="periodic-reconcile",
+                trace_id=f"rec-infl-{self.account_id[:8]}-{int(now.timestamp())}-{info['consecutive_deferral']}"[
+                    :64
+                ],
+                payload={
+                    "account_id": self.account_id,
+                    "not_persisted_to_reconcile_incidents": True,
+                    "kill_switch_touched": False,
+                    "deferral_note_ru": (
+                        "Позиции и открытые ордера сходятся; расхождение кэша объясняется недавними сделками, "
+                        "по которым проводка комиссии потока ордеров ещё не пришла в cash_ledger. "
+                        "Инцидент CRITICAL и HALT_NEW не взводятся до исчерпания лимита/окна проверки."
+                    ),
+                    **info,
+                },
+                occurred_at=now,
+            )
 
     def _record_broker_unavailable(self, error_type: str) -> None:
         with self.engine.begin() as conn:

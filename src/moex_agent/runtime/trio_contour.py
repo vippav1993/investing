@@ -1028,8 +1028,17 @@ class TrioOrchestrator:
                     " WHERE o.account_id = :acc AND o.filled_qty_lots > 0"
                     " AND o.current_exchange_order_id IS NOT NULL"
                     " AND o.updated_at >= now() - interval '7 days'"
+                    " AND ("
+                    "   o.status NOT IN ('FILLED', 'CANCELED', 'REJECTED', 'EXPIRED')"
+                    "   OR o.updated_at >= now() - interval '20 minutes'"
+                    "   OR NOT EXISTS (SELECT 1 FROM cash_ledger cl WHERE cl.entry_type = 'COMMISSION'"
+                    "                  AND cl.note = ('order_stream_exec_comm:' || o.order_uuid::text))"
+                    " )"
                     " GROUP BY o.order_uuid, o.current_exchange_order_id, o.updated_at"
-                    " ORDER BY o.updated_at DESC LIMIT 200"
+                    " ORDER BY (EXISTS (SELECT 1 FROM cash_ledger cl WHERE cl.entry_type = 'COMMISSION'"
+                    "                  AND cl.note = ('order_stream_exec_comm:' || o.order_uuid::text))) ASC,"
+                    " COALESCE(MAX(f.trade_ts), o.updated_at) DESC"
+                    " LIMIT 12"
                 ),
                 {"acc": account_id},
             ).fetchall()
@@ -1040,11 +1049,16 @@ class TrioOrchestrator:
         return out
 
     async def _commission_sync_once(self) -> int:
-        posted_count = 0
-        for rt in self.slots:
-            rows = await asyncio.to_thread(self._recent_filled_orders_sync, rt.binding.account_id)
-            for order_uuid, exchange_order_id, eff_ts in rows:
-                try:
+        sem = asyncio.Semaphore(3)
+
+        async def _sync_one(
+            rt: _StrategySlot,
+            order_uuid: Any,
+            exchange_order_id: str,
+            eff_ts: Any,
+        ) -> int:
+            try:
+                async with sem:
                     st = await self.transport.unary(
                         service="tinkoff.public.invest.api.contract.v1.SandboxService",
                         method="GetSandboxOrderState",
@@ -1056,25 +1070,32 @@ class TrioOrchestrator:
                         response_type=orders_pb2.OrderState,
                         timeout_s=5.0,
                     )
-                except Exception as exc:
-                    logger.debug(
-                        "commission sync GetSandboxOrderState failed (%s)", type(exc).__name__
-                    )
-                    continue
                 if not st.HasField("executed_commission"):
-                    continue
+                    return 0
                 comm = money_value_to_decimal(st.executed_commission)
                 if comm <= 0:
-                    continue
+                    return 0
                 delta = await rt.ingestor.post_commission_delta_for_order(
                     order_account=rt.binding.account_id,
                     order_uuid=order_uuid,
                     reported_total=comm,
                     effective_ts=eff_ts,
                 )
-                if delta > 0:
-                    posted_count += 1
-                    self._commission_sync_posted_total += 1
+                return 1 if delta > 0 else 0
+            except Exception as exc:
+                logger.debug("commission sync GetSandboxOrderState failed (%s)", type(exc).__name__)
+                return 0
+
+        coros = []
+        for rt in self.slots:
+            rows = await asyncio.to_thread(self._recent_filled_orders_sync, rt.binding.account_id)
+            for order_uuid, exchange_order_id, eff_ts in rows:
+                coros.append(_sync_one(rt, order_uuid, exchange_order_id, eff_ts))
+        if not coros:
+            return 0
+        results = await asyncio.gather(*coros)
+        posted_count = sum(results)
+        self._commission_sync_posted_total += posted_count
         return posted_count
 
     async def _commission_sync_loop(self, stop_event: asyncio.Event) -> None:
@@ -1084,7 +1105,7 @@ class TrioOrchestrator:
             except Exception as exc:
                 logger.warning("commission sync pass skipped (%s)", type(exc).__name__)
             with suppress(TimeoutError):
-                await asyncio.wait_for(stop_event.wait(), timeout=60.0)
+                await asyncio.wait_for(stop_event.wait(), timeout=20.0)
 
     async def _supervised(
         self,
@@ -1247,6 +1268,7 @@ class TrioOrchestrator:
                     "reconcile_runs": rt.rec_runner.stats.runs_completed,
                     "reconcile_clean_runs": rt.rec_runner.stats.clean_runs,
                     "reconcile_incident_runs": rt.rec_runner.stats.incident_runs,
+                    "reconcile_inflight_deferred_runs": rt.rec_runner.stats.inflight_deferred_runs,
                     "auto_stops": rt.stop_monitor.stats.model_dump(mode="json"),
                     "sweeper_cancelled": rt.sweeper.cancelled_count,
                     "sweeper_errors": rt.sweeper.error_count,

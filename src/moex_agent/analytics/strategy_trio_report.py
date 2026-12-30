@@ -324,6 +324,69 @@ def _bar_ts_utc(val: Any) -> datetime | None:
     return val.astimezone(UTC)
 
 
+def fifo_open_entry_price(
+    fills: Sequence[Mapping[str, Any]], *, instrument_uid: str
+) -> Decimal | None:
+    """Average entry price per share of currently open FIFO lots (commission excluded, pure math)."""
+    q: list[list[Any]] = []
+    pos = 0
+    rows = [f for f in fills if str(f["instrument_uid"]) == instrument_uid]
+    rows.sort(key=lambda r: (r["trade_ts"], int(r.get("ingest_seq") or 0)))
+    for f in rows:
+        side = str(f["side"]).upper()
+        qty = int(f["qty_lots"])
+        if qty < 1 or side not in ("BUY", "SELL"):
+            continue
+        delta = qty if side == "BUY" else -qty
+        price = _d(f["price"])
+        if price <= 0:
+            continue
+        prev = pos
+        pos += delta
+        rem = delta
+        if prev == 0 or (prev > 0) == (delta > 0):
+            q.append([abs(delta), price])
+            continue
+        take = min(abs(prev), abs(rem))
+        left_to_close = take
+        while left_to_close > 0 and q:
+            front = q[0]
+            use = min(int(front[0]), left_to_close)
+            front[0] = int(front[0]) - use
+            left_to_close -= use
+            if int(front[0]) == 0:
+                q.pop(0)
+        if (prev > 0) != (pos > 0) and pos != 0:
+            new_qty = abs(pos)
+            q.append([new_qty, price])
+    total_lots = sum(int(x[0]) for x in q)
+    if total_lots <= 0 or pos == 0:
+        return None
+    total_cost = sum(Decimal(int(x[0])) * Decimal(str(x[1])) for x in q)
+    return total_cost / Decimal(total_lots)
+
+
+def compute_exit_level_metrics(
+    *,
+    mark_price: Decimal | None,
+    level_price: Decimal | None,
+    qty_lots: int,
+    lot_size: int,
+    entry_price: Decimal | None,
+) -> dict[str, str | None]:
+    """Signed % from current mark to exit level and expected PnL RUB at level vs open FIFO cost basis."""
+    dist_pct: str | None = None
+    if mark_price is not None and mark_price > 0 and level_price is not None and level_price > 0:
+        q = ((level_price - mark_price) / mark_price * Decimal("100")).quantize(Decimal("0.01"))
+        sign_txt = "+" if q > 0 else ""
+        dist_pct = f"{sign_txt}{format(q, 'f')}"
+    pnl_rub: str | None = None
+    if entry_price is not None and level_price is not None and qty_lots != 0 and lot_size >= 1:
+        raw = (level_price - entry_price) * Decimal(lot_size) * Decimal(qty_lots)
+        pnl_rub = _signed_money(raw)
+    return {"distance_pct": dist_pct, "pnl_at_level_rub": pnl_rub}
+
+
 def compute_strategy_exit_level(
     strategy_id: str,
     qty_lots: int,
@@ -667,7 +730,29 @@ def build_strategy_trio_report(
                     f" Сейчас уже действует сигнал закрытия (FLAT, до {vu_msk} МСК): если L2-карточка пришла в Telegram —"
                     " закрытие по её кнопке; если карточки нет, она могла не пройти лимит частоты отправки карточек или риск-фильтр."
                 )
-            pd_row["planned_exit_rule_ru"] = str(pe_info["rule_ru"]) + active_note
+            entry_px = fifo_open_entry_price(fills, instrument_uid=uid)
+            pd_row["entry_price"] = format(entry_px, "f") if entry_px is not None else None
+            mark_val = _d(pd_row["mark_price"]) if pd_row.get("mark_price") is not None else None
+            level_val = _d(pe_info["price"]) if pe_info.get("price") is not None else None
+            metrics = compute_exit_level_metrics(
+                mark_price=mark_val,
+                level_price=level_val,
+                qty_lots=int(pd_row["qty_lots"]),
+                lot_size=int(pd_row.get("lot_size") or 1),
+                entry_price=entry_px,
+            )
+            pd_row["planned_exit_distance_pct"] = metrics["distance_pct"]
+            pd_row["planned_pnl_at_level_rub"] = metrics["pnl_at_level_rub"]
+            pd_row["planned_exit_rule_ru"] = (
+                str(pe_info["rule_ru"])
+                + active_note
+                + (
+                    f" Средняя цена открытых лотов (FIFO): {_price4(entry_px)} ₽; "
+                    f"ожидаемый PnL при закрытии по этому уровню: {metrics['pnl_at_level_rub'] or 'н/д'} ₽ (до комиссии и без учёта проскальзывания)."
+                    if entry_px is not None
+                    else ""
+                )
+            )
         long_open = sum(1 for p in pos_detail if int(p["qty_lots"]) > 0)
         short_open = sum(1 for p in pos_detail if int(p["qty_lots"]) < 0)
 

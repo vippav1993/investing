@@ -237,3 +237,64 @@ def test_pit_stale_and_future_bars_excluded_and_insufficient_bars() -> None:
     few = compute_strategy_exit_level(sid, 10, base[:30], as_of=as_of)
     assert few["price"] is None
     assert "Недостаточно" in few["rule_ru"]
+
+
+def test_fifo_open_entry_price_and_exit_level_metrics() -> None:
+    from moex_agent.analytics.strategy_trio_report import (
+        compute_exit_level_metrics,
+        fifo_open_entry_price,
+    )
+
+    def fl(side: str, qty: int, price: str, sec: int) -> dict[str, Any]:
+        return {
+            "instrument_uid": "u1",
+            "side": side,
+            "qty_lots": qty,
+            "price": Decimal(price),
+            "trade_ts": T0 + timedelta(seconds=sec),
+            "ingest_seq": sec,
+        }
+
+    # Flat -> 10 @100 -> +10 @110 -> sell 10 FIFO closes @100 -> remaining 10 @110 -> avg 110.
+    fills1 = [fl("BUY", 10, "100", 1), fl("BUY", 10, "110", 2), fl("SELL", 10, "115", 3)]
+    ep = fifo_open_entry_price(fills1, instrument_uid="u1")
+    assert ep == Decimal("110"), ep
+
+    # Reversal: sell 15 of remaining 10 -> closes 10 @110 and opens short 5 @120 -> avg entry 120.
+    fills2 = [*fills1, fl("SELL", 15, "120", 4)]
+    ep2 = fifo_open_entry_price(fills2, instrument_uid="u1")
+    assert ep2 == Decimal("120"), ep2
+
+    # Close short completely -> None.
+    fills3 = [*fills2, fl("BUY", 5, "118", 5)]
+    assert fifo_open_entry_price(fills3, instrument_uid="u1") is None
+
+    m_long = compute_exit_level_metrics(
+        mark_price=Decimal("2417"),
+        level_price=Decimal("2412"),
+        qty_lots=20,
+        lot_size=1,
+        entry_price=Decimal("2410"),
+    )
+    assert m_long["distance_pct"] == "-0.21"
+    assert m_long["pnl_at_level_rub"] == "+40.00"
+
+    # SHORT 5 lots, lot_size 10: entry 100, mark 95, level 96 -> PnL = (96-100)*10*(-5) = +200, dist from mark +1.05%.
+    m_short = compute_exit_level_metrics(
+        mark_price=Decimal("95"),
+        level_price=Decimal("96"),
+        qty_lots=-5,
+        lot_size=10,
+        entry_price=Decimal("100"),
+    )
+    assert m_short["distance_pct"] == "+1.05"
+    assert m_short["pnl_at_level_rub"] == "+200.00"
+
+    m_none = compute_exit_level_metrics(
+        mark_price=None,
+        level_price=Decimal("10"),
+        qty_lots=10,
+        lot_size=1,
+        entry_price=None,
+    )
+    assert m_none == {"distance_pct": None, "pnl_at_level_rub": None}

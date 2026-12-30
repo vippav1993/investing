@@ -4931,6 +4931,10 @@
             tdPlan.title = p.planned_exit_rule_ru || "Ценовой триггер выхода стратегии";
             tdPlan.appendChild(el("div", null, fmtDecShort(p.planned_exit_price, 4)));
             if (p.planned_exit_basis_ru) tdPlan.appendChild(el("div", "muted", String(p.planned_exit_basis_ru)));
+            const planMeta = [];
+            if (p.planned_exit_distance_pct !== null && p.planned_exit_distance_pct !== undefined) planMeta.push(String(p.planned_exit_distance_pct) + "%");
+            if (p.planned_pnl_at_level_rub) planMeta.push("к входу " + fmtSignedRub(p.planned_pnl_at_level_rub));
+            if (planMeta.length) tdPlan.appendChild(el("div", "muted", planMeta.join(" · ")));
             if (p.close_signal_active) tdPlan.appendChild(el("div", "muted", "сигнал выхода активен"));
           } else {
             tdPlan.textContent = "н/д";
@@ -4951,7 +4955,7 @@
       } else if (sidPlan.indexOf("reversion") >= 0) {
         planNote = "План закрытия — цель возврата к средней SMA20: S3 закрывает LONG при закрытии 5m >= SMA20 и SHORT при <= SMA20 (уровень обновляется каждые 5 мин). Закрытие по сигналу — по кнопке L2 (TTL 180 с). «Стоп» закрывает автоматически. Также выход при ADX>30 и тайм-стоп 16 баров (~80 мин); фиксированного тейк-профита нет.";
       }
-      card.appendChild(el("p", "scope-note", planNote));
+      card.appendChild(el("p", "scope-note", planNote + " Под уровнем: процент от текущего марка до уровня и ожидаемый PnL к вашей средней цене открытых лотов (до комиссии и проскальзывания)."));
       card.appendChild(el("p", "scope-note", "Счёт песочницы: " + s.account_id));
       wrap.appendChild(card);
     });

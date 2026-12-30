@@ -45,18 +45,29 @@
      sudo -n docker exec investing-app-1 python scripts/run_trio_backtest.py --strategy-id trio_donchian_rvol_5m_v1 --source db --top-n 10 --params-json '{"rvol_min":"1.4"}'
      ```
    - Полноценные 6 месяцев из официальных 1m MOEX ISS (агрегируются в 5m по основной сессии с pinned TLS и PIT `lot_size`; кэш на диске контейнера):
-     - **СТРОГО ЗАПРЕЩЕНО запускать тяжёлые `iss-1m` прогоны в окне 09:40–19:15 МСК будней** — раннер сам вернёт отказ-защиту `is_paper_trading_window_msk`. Не передавай `--allow-during-window` без прямого письменного разрешения оператора в чате. Запускай только до 09:30 МСК, после 19:15 МСК (но учитывай, что ВМ выключается облачным триггером в **20:00 МСК** в торговые дни — значит послерыночное окно короткое, основной безопасный слот для длинных бэктестов — выходные дни, когда ВМ включена только в торговые часы? На выходных ВМ тоже может быть выключена по графику питания — проверяй время и не оставляй фоновые процессы при выключении ВМ в 20:00).
+       - **СТРОГО ЗАПРЕЩЕНО запускать тяжёлые `iss-1m` прогоны в окне 09:40–19:15 МСК будней** — раннер сам вернёт отказ-защиту `is_paper_trading_window_msk`. Не передавай `--allow-during-window` без прямого письменного разрешения оператора в чате. ВМ автоматически работает только в торговые дни `09:40–20:00 МСК` и выключается в **20:00 МСК**, поэтому на графике питания безопасный слот — только **`19:15–19:55 МСК`** в торговый день (одним завершённым проходом, без фоновых процессов к 20:00) либо когда оператор вручную включил ВМ вне торгового окна и подтвердил время работы.
      - Если запуск допустим по времени — пример с плато (плато считается по умолчанию, если не передан `--skip-plateau`) и созданием настоящей заявки в Inbox с TTL 18 ч:
        ```bash
-       sudo -n docker exec investing-app-1 python scripts/run_trio_backtest.py --strategy-id trio_bb_rsi_reversion_5m_v1 --source iss-1m --iss-months 6 --top-n 10 --params-json '{"rsi_long_max":"32"}' --proposal-ttl-hours 18 --output-json /app/data/runtime/bt_last.json
+       # /app в контейнере read-only, а /tmp у app — tmpfs 64 МБ: тяжёлый iss-1m запускай одноразовым контейнером
+       # с дисковым кэшем на хосте (SSD) и записью результата в /btout на хосте, НЕ в /app:
+       sudo -n mkdir -p /opt/investing/data/runtime/iss_5m_cache /opt/investing/data/runtime/bt_out
+       APP_DB_URL="$(sudo -n docker inspect investing-app-1 --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^DATABASE_URL=//p')"
+       sudo -n docker run --rm --network investing_default --read-only --tmpfs /tmp:rw,size=512m \
+         -e DATABASE_URL="$APP_DB_URL" -e MOEX_ISS_5M_CACHE_DIR=/cache \
+         -v /opt/investing/data/runtime/iss_5m_cache:/cache \
+         -v /opt/investing/data/runtime/bt_out:/btout \
+         investing-app:latest python scripts/run_trio_backtest.py \
+         --strategy-id trio_bb_rsi_reversion_5m_v1 --source iss-1m --iss-months 6 --top-n 10 \
+         --params-json '{"rsi_long_max":"32"}' --proposal-ttl-hours 18 --output-json /btout/bt_last.json
        ```
 
 5. **Подача заявки агента в «Одобрения» (Human-in-the-loop)** — только журнал `audit_log`, с пометкой `source="AGENT_API"`:
    ```bash
    sudo -n docker exec -i investing-app-1 python scripts/quant_evolution_agent_cli.py propose --stdin <<'JSON'
-   {"kind":"param_change","target_strategy_id":"trio_bb_rsi_reversion_5m_v1","title":"Краткий заголовок гипотезы","diff":{"rsi_long_max":"28"},"rationale":"Гипотеза и конкретные цифры Champion vs S0 IS/OOS из прогона, N, DSR, N_trials, плато","risk_note":"Чем рискуем, если гипотеза неверна","ttl_hours":18,"base_version_id":"sandbox-trio-v1","context":{"champion_challenger":{}}}
+   {"kind":"param_change","target_strategy_id":"trio_bb_rsi_reversion_5m_v1","title":"Краткий заголовок гипотезы","diff":{"rsi_long_max":"28"},"rationale":"Гипотеза и конкретные цифры Champion vs S0 IS/OOS из прогона, N, DSR, N_trials, плато","risk_note":"Чем рискуем, если гипотеза неверна","ttl_hours":18,"base_version_id":"CURRENT_CODE_VERSION_ИЗ_BRIEFING","context":{"champion_challenger":{}}}
    JSON
    ```
+   **ТЫ НИКОГДА НЕ ЗАПУСКАЕШЬ ВНЕДРЕНИЕ САМ:** `scripts/ops/deploy_trio_proposal.py` (особенно с `--apply` или `--allow-running-restart`) и перезапуск `moex-paper-window` тобой запрещены. Ты только создаёшь заявки и кандидатов. Внедрение выполняет оператор или ассистент по прямой письменной команде человека через `scripts/ops/deploy_trio_proposal.py`. В поле `base_version_id` подставляй актуальный `code_version` целевой стратегии из вывода команды `context` (не строку-заглушку выше).
    Правила сервера, которые сервер проверяет сам (не пытайся их обойти — получишь JSON `{ok:false, code, message_ru}` и код выхода 2):
    - `kind` ∈ `param_change`, `multiplier_change`, `weight_change`, `stage_change`, `risk_limit_change`; `ttl_hours` строго 12..24;
    - `param_change` меняет ≤3 параметров в заявке и ≤3 различных параметров на стратегию за день МСК, и **не более одной активной PENDING заявки на стратегию одновременно** (если по стратегии уже есть PENDING — не плоди новую: сначала дождись решения человека или отклонения; просроченную заявку не одобрить);

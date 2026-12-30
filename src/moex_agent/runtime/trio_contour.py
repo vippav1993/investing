@@ -19,6 +19,7 @@ from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import partial
+from pathlib import Path
 from typing import Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
@@ -72,6 +73,11 @@ from moex_agent.runtime.telegram_l2 import (
     make_db_order_bundle_resolver,
 )
 from moex_agent.runtime.telemetry import publish_health_snapshot
+from moex_agent.runtime.trio_config import (
+    DEFAULT_BASELINE_CODE_VERSION,
+    build_trio_strategy_with_runtime,
+    load_trio_runtime_config,
+)
 from moex_agent.runtime.trio_execution import (
     L2CardRateLimiter,
     MultiAccountEmsOrderSubmitter,
@@ -93,7 +99,7 @@ logger = logging.getLogger(__name__)
 
 INSTRUMENTS_SERVICE = "tinkoff.public.invest.api.contract.v1.InstrumentsService"
 TOP100_INDEX_CODE = "MOEX_EQIN_TOP100"
-CODE_VERSION_TRIO = "sandbox-trio-v1"
+CODE_VERSION_TRIO = DEFAULT_BASELINE_CODE_VERSION
 
 
 class TrioAccountBinding(BaseModel):
@@ -471,6 +477,7 @@ class TrioOrchestrator:
         order_ttl_seconds: float = 45.0,
         cancel_open_orders_on_start: bool = True,
         health_snapshot_interval_seconds: float = 8.0,
+        runtime_params_config_path: Path | None = None,
     ) -> None:
         if health_snapshot_interval_seconds <= 0:
             raise ValueError("health_snapshot_interval_seconds must be > 0")
@@ -494,6 +501,7 @@ class TrioOrchestrator:
         self.step_delay_seconds = step_delay_seconds
         self.order_ttl_seconds = order_ttl_seconds
         self.cancel_open_orders_on_start = cancel_open_orders_on_start
+        self.runtime_params_config_path = runtime_params_config_path
 
         self.latest_quotes: dict[str, QuoteEvent] = {}
         self.slots: list[_StrategySlot] = []
@@ -647,8 +655,11 @@ class TrioOrchestrator:
         pre_recs: dict[str, Any] = {}
         recoveries: dict[str, Any] = {}
 
+        runtime_cfg = load_trio_runtime_config(self.runtime_params_config_path)
+        runtime_strategies_info: dict[str, Any] = {}
         for b in self.accounts_config.bindings:
-            strat = strategy_factory(b.strategy_id)
+            strat, rt_info = build_trio_strategy_with_runtime(b.strategy_id, runtime_cfg)
+            runtime_strategies_info[b.strategy_id] = rt_info
             exec_adapter = TInvestSandboxExecutionAdapter(
                 self.transport,
                 wal_guard=make_broker_wal_guard(
@@ -754,7 +765,7 @@ class TrioOrchestrator:
                 limits=limits,
                 start_time=now0,
                 initial_nav_rub=self.accounts_config.initial_cash_rub,
-                code_version=CODE_VERSION_TRIO,
+                code_version=str(runtime_strategies_info[b.strategy_id]["code_version"]),
                 service_id=f"trio-svc-{b.strategy_id}"[:64],
                 autonomy=AutonomyLevel.L2,
                 timeframe=self.timeframe,
@@ -824,6 +835,7 @@ class TrioOrchestrator:
                     **universe.model_dump(mode="json"),
                     "snapshot_at": now0.isoformat(),
                     "timeframe": self.timeframe,
+                    "runtime_strategies": runtime_strategies_info,
                 },
                 occurred_at=now0,
             )
@@ -847,6 +859,7 @@ class TrioOrchestrator:
 
         self.preparation = {
             "universe": universe.model_dump(mode="json"),
+            "runtime_strategies": runtime_strategies_info,
             "opening_cash_sync": opening_syncs,
             "pre_start_reconcile": pre_recs,
             "order_recovery_ready": {

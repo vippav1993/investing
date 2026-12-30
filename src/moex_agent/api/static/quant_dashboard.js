@@ -3577,7 +3577,7 @@
       }
     } else if (p.status === "APPROVED_SANDBOX" && !p.is_deployed) {
       // Deployment confirmation form (separate from approval — records FACT of deployment)
-      const depInfo = infoBanner("Заявка одобрена оператором В ЖУРНАЛЕ, но это ещё НЕ подтверждённое внедрение в торговлю. Если конфигурация с новым Version ID уже внедрена процедурой деплоя — подтвердите факт ниже (Version ID + хеш конфига записываются в audit_log, после чего правка попадает в реестр эффекта 20/50/100 циклов).", "info");
+      const depInfo = infoBanner("Заявка одобрена оператором В ЖУРНАЛЕ, но одобрение само не меняет торговлю. Процедура внедрения на VPS: сначала dry-run проверка (без изменений) — sudo -n python3 scripts/ops/deploy_trio_proposal.py --proposal-id " + p.proposal_id + " — затем применение — та же команда с --apply (для работающего окна также --allow-running-restart). После фактического старта контейнера с новым Version ID скрипт сам запишет mark-deployed с точным хешем конфига и правка попадёт в реестр эффекта 20/50/100 циклов. Если конфиг уже внедрён вручную и проверен — подтвердите факт ниже:", "info");
       actBox.appendChild(depInfo);
       const dd = qt.deployDraft[p.proposal_id] || { ver: p.proposed_version_id || "", hash: p.config_sha256 || "", mode: "SANDBOX" };
       qt.deployDraft[p.proposal_id] = dd;

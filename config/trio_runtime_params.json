@@ -1,0 +1,17 @@
+{
+  "schema": "trio_runtime_params_v1",
+  "strategies": {
+    "trio_trend_pullback_5m_v1": {
+      "code_version": "sandbox-trio-v2",
+      "params": {}
+    },
+    "trio_donchian_rvol_5m_v1": {
+      "code_version": "sandbox-trio-v2",
+      "params": {}
+    },
+    "trio_bb_rsi_reversion_5m_v1": {
+      "code_version": "sandbox-trio-v2",
+      "params": {}
+    }
+  }
+}

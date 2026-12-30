@@ -43,6 +43,11 @@ from moex_agent.core.barriers import (  # noqa: E402
 from moex_agent.core.enums import AutonomyLevel, KillSwitchMode, TradingEnv  # noqa: E402
 from moex_agent.risk.limits import load_risk_limits  # noqa: E402
 from moex_agent.runtime.telegram_l2 import read_env_or_dotenv  # noqa: E402
+from moex_agent.runtime.trio_config import (  # noqa: E402
+    TrioRuntimeConfigError,
+    build_trio_strategy_with_runtime,
+    load_trio_runtime_config,
+)
 from moex_agent.runtime.trio_contour import TrioAccountsConfig, TrioOrchestrator  # noqa: E402
 
 NUC_CRT = ROOT / "infra" / "certs" / "russian-trusted-root-ca.crt"
@@ -91,6 +96,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--accounts-config",
         type=Path,
         default=ROOT / "config" / "sandbox_three_accounts.json",
+    )
+    p.add_argument(
+        "--runtime-params-config",
+        type=Path,
+        default=ROOT / "config" / "trio_runtime_params.json",
     )
     p.add_argument("--timeframe", default="5m")
     p.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
@@ -185,6 +195,17 @@ def main(argv: list[str] | None = None) -> int:
     except ValidationError as exc:
         print(f"Некорректный {args.accounts_config}: {exc}", file=sys.stderr)
         return 2
+    try:
+        rt_cfg = load_trio_runtime_config(args.runtime_params_config)
+        rt_preview = {
+            sid: build_trio_strategy_with_runtime(sid, rt_cfg)[1] for sid in rt_cfg.strategies
+        }
+    except TrioRuntimeConfigError as exc:
+        print(
+            f"Отказ: runtime-параметры трио некорректны ({exc.code}): {exc.message_ru}",
+            file=sys.stderr,
+        )
+        return 2
 
     tg_token: str | None = None
     allowed_users: frozenset[int] = frozenset()
@@ -237,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
                     "accounts": [b.account_id for b in acc_cfg.bindings],
                     "short_enabled": limits.short_enabled,
                     "limits_version": limits.version,
+                    "runtime_strategies": rt_preview,
                 },
                 ensure_ascii=False,
             )
@@ -286,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
             step_delay_seconds=args.step_delay_seconds,
             order_ttl_seconds=args.order_ttl_seconds,
             cancel_open_orders_on_start=not args.skip_cancel_open_orders,
+            runtime_params_config_path=args.runtime_params_config,
         )
         try:
             return await orch.run(stop_event, run_seconds=None)

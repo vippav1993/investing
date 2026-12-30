@@ -27,6 +27,10 @@ Verified against pinned proto contracts AND live T-Invest Sandbox RPC responses 
 - Missing order on T-Invest Sandbox answers gRPC `NOT_FOUND` with business code `50005` (measured live
   for both `ORDER_ID_TYPE_REQUEST` and `ORDER_ID_TYPE_EXCHANGE`). Only that exact signal counts as proven
   absence; other RPC/network errors never terminate or alter local orders.
+- `FILLED` orders whose local `fills` quantity is below `orders.qty_lots` (e.g. synchronous PostOrder FILLED
+  outcome before stream fills arrived, or shutdown race) are ALSO included in the candidate set and healed
+  from verified broker state/trades without altering their terminal status (missing fills + exact commission
+  delta are ingested idempotently via `record_fill`).
 - Ingest is delegated to `PostgresOrderStreamIngestor` with `source_seq=None` (never disturbs live stream
   `StreamSeqGate` watermarks), `authoritative_exchange_id=True` (exchange `order_id` from verified unary
   `GetOrderState` is a confirmed exchange ID, not a stream provisional first-frame ID) and verified
@@ -318,7 +322,8 @@ class TInvestOrderRecovery:
             raise ValueError("ems and executor are both required when cancel_open_orders=True")
 
         started_at = ensure_utc(self.clock.now())
-        rows = await asyncio.to_thread(self._load_open_rows_sync, account_id)
+        filled_since = started_at - timedelta(hours=self.operations_lookback_hours)
+        rows = await asyncio.to_thread(self._load_open_rows_sync, account_id, filled_since)
         ops_cache: dict[str, list[orders_pb2.OrderTrade]] | None = None
 
         async def trades_lookup() -> dict[str, list[orders_pb2.OrderTrade]]:
@@ -471,6 +476,31 @@ class TInvestOrderRecovery:
         ou = row["order_uuid"]
         current = OrderStatus(str(row["o_status"]))
         if is_terminal(current):
+            if current == OrderStatus.FILLED:
+                local_filled = await asyncio.to_thread(self._filled_lots_for_order_sync, ou)
+                if local_filled < int(row["qty_lots"]):
+                    st_missing = await self._lookup_broker_state(
+                        account_id=account_id,
+                        exchange_order_id=row["current_exchange_order_id"],
+                        idem_key=row["idempotency_key"],
+                    )
+                    if st_missing is not None:
+                        item_m = await self._sync_found_order(
+                            row,
+                            st_missing,
+                            account_id=account_id,
+                            cancel_open_orders=False,
+                            now=now,
+                            trades_lookup=trades_lookup,
+                        )
+                        if (
+                            item_m.action == "SYNCED_FROM_BROKER"
+                            and item_m.filled_lots_db_after == item_m.broker_lots_executed
+                        ):
+                            item_m = item_m.model_copy(
+                                update={"action": "SYNCED_MISSING_FILLS_ON_FILLED_ORDER"}
+                            )
+                        return item_m, False
             return (
                 RecoveredOrderItem(
                     order_uuid=ou,
@@ -917,18 +947,33 @@ class TInvestOrderRecovery:
             " JOIN instruments ins ON ins.instrument_uid = o.instrument_uid"
         )
 
-    def _load_open_rows_sync(self, account_id: str) -> list[dict[str, Any]]:
-        sql = (
-            self._select_sql()
-            + " WHERE o.account_id = :acc AND o.status NOT IN ('FILLED','CANCELED','REJECTED','EXPIRED')"
-            " ORDER BY o.updated_at ASC, o.order_uuid ASC LIMIT :lim"
-        )
-        with self.engine.connect() as conn:
-            rows = (
-                conn.execute(text(sql), {"acc": account_id, "lim": self.max_orders_per_run})
-                .mappings()
-                .all()
+    def _load_open_rows_sync(
+        self, account_id: str, filled_since: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        if filled_since is None:
+            sql = (
+                self._select_sql()
+                + " WHERE o.account_id = :acc AND o.status NOT IN ('FILLED','CANCELED','REJECTED','EXPIRED')"
+                " ORDER BY o.updated_at ASC, o.order_uuid ASC LIMIT :lim"
             )
+            params: dict[str, Any] = {"acc": account_id, "lim": self.max_orders_per_run}
+        else:
+            sql = (
+                self._select_sql() + " WHERE o.account_id = :acc AND ("  # noqa: S608 - static SQL, bound params
+                " o.status NOT IN ('FILLED','CANCELED','REJECTED','EXPIRED')"
+                " OR (o.status = 'FILLED' AND o.created_at >= :filled_since"
+                " AND COALESCE((SELECT SUM(f.qty_lots) FROM fills f WHERE f.order_uuid = o.order_uuid), 0)"
+                " < o.qty_lots))"
+                " ORDER BY CASE WHEN o.status = 'FILLED' THEN 1 ELSE 0 END ASC,"
+                " o.updated_at ASC, o.order_uuid ASC LIMIT :lim"
+            )
+            params = {
+                "acc": account_id,
+                "filled_since": filled_since,
+                "lim": self.max_orders_per_run,
+            }
+        with self.engine.connect() as conn:
+            rows = conn.execute(text(sql), params).mappings().all()
         return [dict(r) for r in rows]
 
     def _load_row_by_uuid_sync(self, order_uuid: UUID) -> dict[str, Any] | None:

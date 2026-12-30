@@ -503,6 +503,7 @@ class TrioOrchestrator:
         self._canon_to_broker_map: dict[str, str] = {}
         self._candle_poller: PacedCandlePoller | None = None
         self._l2_stats: Any = None
+        self._l2_accepting_submissions: bool = False
         self._l2_extra: dict[str, int] = {}
         self._outbox_relay: OutboxRelay | None = None
         self._outbox_consumer: OutboxConsumer | None = None
@@ -873,7 +874,9 @@ class TrioOrchestrator:
                 )
                 for rt in self.slots
             }
-            multi_submitter = MultiAccountEmsOrderSubmitter(submitters_by_acc)
+            multi_submitter = MultiAccountEmsOrderSubmitter(
+                submitters_by_acc, can_submit=lambda: self._l2_accepting_submissions
+            )
             tg_service = MultiAccountTelegramL2Service(
                 self.engine,
                 tg_cfg,
@@ -901,6 +904,7 @@ class TrioOrchestrator:
                         max_per_strategy=1, max_global=3, window_seconds=60.0
                     ),
                     ttl_seconds=180,
+                    accepting=lambda: self._l2_accepting_submissions,
                 )
                 self._outbox_relay = OutboxRelay(
                     self.engine, topics=[DECISION_OUTBOX_TOPIC], max_queue_size=512
@@ -1170,9 +1174,11 @@ class TrioOrchestrator:
         try:
             await self.prepare()
         except BaseException:
+            self._l2_accepting_submissions = False
             if self._bot_client is not None:
                 await self._bot_client.aclose()
             raise
+        self._l2_accepting_submissions = True
         internal_stop = asyncio.Event()
         worker_errors: list[dict[str, Any]] = []
         tasks: list[asyncio.Task[None]] = []
@@ -1252,6 +1258,7 @@ class TrioOrchestrator:
                     stopped_by = "duration_limit"
             else:
                 await stop_event.wait()
+            self._l2_accepting_submissions = False
             internal_stop.set()
 
             if tasks:
@@ -1260,6 +1267,7 @@ class TrioOrchestrator:
                     t.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
         finally:
+            self._l2_accepting_submissions = False
             internal_stop.set()
             if self._bot_client is not None:
                 await self._bot_client.aclose()

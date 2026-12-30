@@ -138,6 +138,7 @@ def build_trio_l2_card_handler(
     recipients: Sequence[tuple[int, int]],
     rate_limiter: L2CardRateLimiter | None = None,
     ttl_seconds: int = 180,
+    accepting: Callable[[], bool] | None = None,
 ) -> tuple[Callable[[OutboxMessage], Coroutine[Any, Any, None]], L2DispatchStats, dict[str, int]]:
     if not recipients:
         raise ValueError("at least one L2 recipient is required")
@@ -179,6 +180,8 @@ def build_trio_l2_card_handler(
 
     async def handler(msg: OutboxMessage) -> None:
         if msg.topic != DECISION_OUTBOX_TOPIC:
+            return
+        if accepting is not None and not accepting():
             return
         try:
             signal = Signal.model_validate(msg.payload["signal"])
@@ -268,12 +271,28 @@ def build_trio_l2_card_handler(
 class MultiAccountEmsOrderSubmitter:
     """Routes L2 submissions strictly to one of the configured per-account EmsOrderSubmitters."""
 
-    def __init__(self, submitters_by_account: Mapping[str, EmsOrderSubmitter]) -> None:
+    def __init__(
+        self,
+        submitters_by_account: Mapping[str, EmsOrderSubmitter],
+        *,
+        can_submit: Callable[[], bool] | None = None,
+    ) -> None:
         if not submitters_by_account:
             raise ValueError("at least one account submitter is required")
         self._submitters = dict(submitters_by_account)
+        self._can_submit = can_submit
 
     async def __call__(self, request: L2SubmissionRequest) -> L2SubmissionResult:
+        if self._can_submit is not None and not self._can_submit():
+            return L2SubmissionResult(
+                accepted_for_submission=False,
+                outcome_code="CONTOUR_STOPPING",
+                detail_ru=(
+                    "Контур останавливается: заявка НЕ отправлена брокеру и новый ордер не создан. "
+                    "Позиция остаётся в исходном состоянии — после перезапуска контура нажмите кнопку "
+                    "на новой L2-карточке."
+                ),
+            )
         sub = self._submitters.get(request.account_id)
         if sub is None:
             return L2SubmissionResult(

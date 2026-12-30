@@ -879,3 +879,136 @@ def test_broker_unavailable_and_cancel_open_orders_modes(
             await run(app_e)
 
     asyncio.run(wrap())
+
+
+def test_filled_order_missing_local_fills_healed_and_reconciles_clean(
+    tmpl: MigratedTemplate,
+) -> None:
+    async def run(app_engine: Engine) -> None:
+        sim = SimBrokerTransport()
+        clock = SystemClock()
+        limits, _signal, intent, _res = await _create_timeout_submission_unknown(
+            app_engine, sim, clock, timeout_after_accept=True
+        )
+        ou = db_paper_order_uuid(intent.intent_id)
+        ex_id = str(next(iter(sim.orders)))
+
+        comm = (intent.limit_price * Decimal(LOT_SIZE * intent.qty_lots) * COMM_RATE).quantize(
+            Decimal("0.000000001")
+        )
+        sim.fill_order(
+            ex_id,
+            qty_lots=intent.qty_lots,
+            price=intent.limit_price,
+            trade_id=f"SIM-{uuid4().hex[:10]}",
+            commission=comm,
+        )
+
+        # Model PostOrder synchronous FILLED RPC outcome recorded before TradesStream delivered fills:
+        # orders.status is already FILLED, but fills / position_ledger / cash postings are absent.
+        with app_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE orders SET status = 'FILLED', current_exchange_order_id = :ex"
+                    " WHERE order_uuid = :u"
+                ),
+                {"ex": ex_id, "u": ou},
+            )
+
+        assert (
+            _db_scalar_sync(
+                app_engine, "SELECT count(*) FROM fills WHERE order_uuid = :u", {"u": ou}
+            )
+            == 0
+        )
+        local_pos_before = _db_scalar_sync(
+            app_engine,
+            "SELECT COALESCE(SUM(qty_lots_delta), 0) FROM position_ledger"
+            " WHERE account_id = :a AND instrument_uid = :u",
+            {"a": intent.account_id, "u": intent.instrument_uid},
+        )
+        assert int(local_pos_before) == 0
+        assert sim.positions_shares[intent.instrument_uid] == intent.qty_lots * LOT_SIZE
+
+        adapter2 = TInvestSandboxExecutionAdapter(
+            sim,
+            wal_guard=lambda _i: None,
+            tick_for=lambda _u: Decimal("0.01"),
+            session_resolver=lambda _dt: SessionProfileName.MAIN,
+            clock=clock,
+        )
+        ems2 = EmsController(
+            executor=adapter2,
+            wal_store=PostgresWalStore(app_engine, limits=limits, clock=clock),
+            approval_consumer=None,
+            clock=clock,
+        )
+        recovery = _make_recovery(app_engine, sim, clock, adapter2, ems2, grace_s=0.0)
+        report = await recovery.recover_non_terminal(intent.account_id)
+
+        assert report.all_resolved and report.ready_for_new_orders, report.model_dump()
+        assert len(report.items) == 1
+        item = report.items[0]
+        assert item.action == "SYNCED_MISSING_FILLS_ON_FILLED_ORDER", item.model_dump()
+        assert item.prior_status == OrderStatus.FILLED and item.final_status == OrderStatus.FILLED
+        assert item.status_transitioned is False
+        assert item.fills_recorded == 1
+        assert item.filled_lots_db_after == intent.qty_lots
+        assert item.broker_lots_executed == intent.qty_lots
+
+        assert (
+            _db_scalar_sync(
+                app_engine, "SELECT status FROM orders WHERE order_uuid = :u", {"u": ou}
+            )
+            == "FILLED"
+        )
+        assert (
+            int(
+                _db_scalar_sync(
+                    app_engine,
+                    "SELECT qty_lots FROM fills WHERE order_uuid = :u",
+                    {"u": ou},
+                )
+            )
+            == intent.qty_lots
+        )
+        local_pos_after = int(
+            _db_scalar_sync(
+                app_engine,
+                "SELECT COALESCE(SUM(qty_lots_delta), 0) FROM position_ledger"
+                " WHERE account_id = :a AND instrument_uid = :u",
+                {"a": intent.account_id, "u": intent.instrument_uid},
+            )
+        )
+        assert local_pos_after * LOT_SIZE == sim.positions_shares[intent.instrument_uid]
+
+        comm_posted = _db_scalar_sync(
+            app_engine,
+            "SELECT COALESCE(SUM(-amount_rub), 0) FROM cash_ledger"
+            " WHERE account_id = :a AND entry_type = 'COMMISSION'",
+            {"a": intent.account_id},
+        )
+        assert Decimal(str(comm_posted)) == comm
+
+        # Idempotent re-run: no duplicate fills and no extra commission delta.
+        report2 = await recovery.recover_non_terminal(intent.account_id)
+        assert report2.all_resolved and report2.scanned_non_terminal == 0
+
+        broker_client = TInvestSandboxBrokerClient(sim, lot_sizes={intent.instrument_uid: LOT_SIZE})
+        rec_runner = PeriodicReconcileRunner(
+            app_engine,
+            broker=broker_client,
+            account_id=intent.account_id,
+            limits=limits,
+            clock=clock,
+            interval_seconds=300.0,
+        )
+        rec = await rec_runner.reconcile_once()
+        assert rec.is_clean, rec.findings
+        assert _verify_audit_sync(app_engine) > 0
+
+    async def wrap() -> None:
+        with tmpl.clone() as (app_e, _own_e):
+            await run(app_e)
+
+    asyncio.run(wrap())

@@ -283,3 +283,39 @@ def test_fifo_cycles_long_short_partial_and_commissions_conservation() -> None:
         and ss["short_closed_net_pnl_rub"] == "594.30"
         and ss["win_rate_pct"] == 100.0
     )
+
+
+def test_multi_account_submitter_shutdown_gate_blocks_before_submission() -> None:
+    calls: list[str] = []
+
+    async def sub_a(req: L2SubmissionRequest) -> L2SubmissionResult:
+        calls.append(req.account_id)
+        return L2SubmissionResult(accepted_for_submission=True, outcome_code="OK")
+
+    allowed = False
+    multi = MultiAccountEmsOrderSubmitter(  # type: ignore[arg-type]
+        {"accA": sub_a}, can_submit=lambda: allowed
+    )
+    req = L2SubmissionRequest(
+        nonce=uuid4(),
+        user_id=1,
+        chat_id=1,
+        order_hash="b" * 64,
+        signal_id=uuid4(),
+        account_id="accA",
+    )
+
+    async def run() -> None:
+        nonlocal allowed
+        r_blocked = await multi(req)
+        assert not r_blocked.accepted_for_submission
+        assert r_blocked.outcome_code == "CONTOUR_STOPPING"
+        assert r_blocked.detail_ru and "НЕ отправлена" in r_blocked.detail_ru
+        assert calls == []
+
+        allowed = True
+        r_ok = await multi(req)
+        assert r_ok.accepted_for_submission and r_ok.outcome_code == "OK"
+        assert calls == ["accA"]
+
+    asyncio.run(run())

@@ -4907,7 +4907,7 @@
       const tbl = el("table", "data-table");
       const thead = el("thead");
       const hr = el("tr");
-      ["Тикер", "Сторона", "Лоты", "Марк", "Стоп"].forEach(function (t) { hr.appendChild(el("th", null, t)); });
+      ["Тикер", "Сторона", "Лоты", "Марк", "Стоп", "План закрытия"].forEach(function (t) { hr.appendChild(el("th", null, t)); });
       thead.appendChild(hr);
       tbl.appendChild(thead);
       const tb = el("tbody");
@@ -4915,7 +4915,7 @@
       if (!op.length) {
         const tr0 = el("tr");
         const td0 = el("td", null, "Открытых позиций нет");
-        td0.colSpan = 5;
+        td0.colSpan = 6;
         tr0.appendChild(td0);
         tb.appendChild(tr0);
       } else {
@@ -4924,13 +4924,24 @@
           tr.appendChild(el("td", null, p.ticker || ""));
           tr.appendChild(el("td", null, p.side_ru || ""));
           tr.appendChild(el("td", null, String(p.qty_lots)));
-          tr.appendChild(el("td", null, p.mark_price || "н/д"));
-          tr.appendChild(el("td", null, p.stop_price || "н/д"));
+          tr.appendChild(el("td", null, p.mark_price ? fmtDecShort(p.mark_price, 4) : "н/д"));
+          tr.appendChild(el("td", null, p.stop_price ? fmtDecShort(p.stop_price, 4) : "н/д"));
+          const tdPlan = el("td");
+          if (p.planned_exit_price) {
+            tdPlan.title = (p.planned_exit_rule_ru || "Уровень планового выхода FLAT") + ". Уровень динамический (пересчёт на каждом закрытом 5m баре), не фиксированный тейк-профит. Заявка уходит лимитом RiskKernel по стакану в момент закрытия.";
+            tdPlan.appendChild(el("div", null, fmtDecShort(p.planned_exit_price, 4)));
+            if (p.planned_exit_basis_ru) tdPlan.appendChild(el("div", "muted", String(p.planned_exit_basis_ru)));
+          } else {
+            tdPlan.textContent = "—";
+            tdPlan.title = p.planned_exit_rule_ru || "Недостаточно закрытых 5m баров для расчёта уровня";
+          }
+          tr.appendChild(tdPlan);
           tb.appendChild(tr);
         });
       }
       tbl.appendChild(tb);
       card.appendChild(tbl);
+      card.appendChild(el("p", "scope-note", "План закрытия — уровень цены, при пересечении которого на закрытии 5m бара срабатывает плановый выход стратегии (сигнал FLAT → ваша кнопка L2): S1 — SMA20, S2 — min/max 10 предыдущих баров, S3 — цель SMA20 (у S3 есть ещё выход при ADX>30 и тайм-стоп). Это динамический ориентир, а не фиксированный тейк-профит; лимит закрывающей заявки RiskKernel считает по стакану в момент выхода. Защитный стоп действует автоматически по колонке «Стоп»."));
       card.appendChild(el("p", "scope-note", "Счёт песочницы: " + s.account_id));
       wrap.appendChild(card);
     });

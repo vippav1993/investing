@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, time, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -24,6 +24,13 @@ def _d(val: Any) -> Decimal:
     if val is None:
         return ZERO
     return Decimal(str(val))
+
+
+def _price_short(val: Any) -> str:
+    if val is None:
+        return "н/д"
+    s = format(_d(val).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP), "f")
+    return s.rstrip("0").rstrip(".") if "." in s else s
 
 
 def _money(val: Decimal) -> str:
@@ -290,6 +297,78 @@ def _positions_at(conn: Connection, account_id: str, cutoff: datetime) -> dict[s
     return {str(r[0]): int(r[1]) for r in rows}
 
 
+def planned_exit_level_for_position(
+    strategy_id: str, qty_lots: int, bars_chrono_hlc: Sequence[tuple[Any, Any, Any]]
+) -> dict[str, Any]:
+    """Planned FLAT-exit trigger level on last closed 5m bar (mirrors strategies/top100_trio.py).
+
+    bars_chrono_hlc: chronological sequence of (high, low, close) Decimal-compatible tuples
+    (oldest first, last element is the most recently closed 5m bar). Pure Decimal math, no I/O.
+    Not a fixed take-profit: level is dynamic and shifts with each closed bar.
+    """
+    highs = [_d(r[0]) for r in bars_chrono_hlc]
+    lows = [_d(r[1]) for r in bars_chrono_hlc]
+    closes = [_d(r[2]) for r in bars_chrono_hlc]
+    n = len(closes)
+
+    def _pack(lvl: Decimal | None, basis: str | None, rule: str) -> dict[str, Any]:
+        return {
+            "price": lvl.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            if lvl is not None
+            else None,
+            "basis_ru": basis if lvl is not None else None,
+            "rule_ru": rule
+            if lvl is not None
+            else "Недостаточно закрытых 5m баров в БД для расчёта уровня выхода",
+        }
+
+    if strategy_id == "trio_trend_pullback_5m_v1":
+        w = 20
+        if n < w:
+            return _pack(None, None, "")
+        sma = sum(closes[-w:], ZERO) / Decimal(w)
+        return _pack(
+            sma,
+            "SMA20",
+            "Сигнал FLAT на закрытии 5m бара при цене ниже SMA20"
+            if qty_lots > 0
+            else "Сигнал FLAT на закрытии 5m бара при цене выше SMA20",
+        )
+
+    if strategy_id == "trio_donchian_rvol_5m_v1":
+        lookback = 10
+        idx = n - 1
+        if idx < lookback:
+            return _pack(None, None, "")
+        if qty_lots > 0:
+            lvl = min(lows[idx - lookback : idx])
+            return _pack(
+                lvl,
+                "min 10 баров",
+                "Сигнал FLAT на закрытии 5m бара ниже минимума 10 предыдущих баров (не считая последнего)",
+            )
+        lvl_s = max(highs[idx - lookback : idx])
+        return _pack(
+            lvl_s,
+            "max 10 баров",
+            "Сигнал FLAT на закрытии 5m бара выше максимума 10 предыдущих баров (не считая последнего)",
+        )
+
+    if strategy_id == "trio_bb_rsi_reversion_5m_v1":
+        w = 20
+        if n < w:
+            return _pack(None, None, "")
+        mid = sum(closes[-w:], ZERO) / Decimal(w)
+        cond_t = "вернулась к SMA20 (>=)" if qty_lots > 0 else "вернулась к SMA20 (<=)"
+        return _pack(
+            mid,
+            "SMA20 (цель)",
+            f"Цель возврата к средней SMA20: сигнал FLAT при {cond_t} на закрытии 5m; дополнительно выход при ADX > 30 и тайм-стопе",
+        )
+
+    return _pack(None, None, "Плановый уровень выхода для этой стратегии не задан")
+
+
 def _mark_price(conn: Connection, account_id: str, uid: str, cutoff: datetime) -> Decimal | None:
     row = conn.execute(
         text(
@@ -447,6 +526,29 @@ def build_strategy_trio_report(
             pd_row["stop_price"] = (
                 format(_d(st_row[0]), "f") if st_row is not None and st_row[0] is not None else None
             )
+            bar_rows = conn.execute(
+                text(
+                    "SELECT start_ts, high, low, close FROM bars"
+                    " WHERE instrument_uid = :u AND timeframe = '5m' AND is_stale = FALSE"
+                    " AND end_ts <= :cut AND volume_lots > 0"
+                    " ORDER BY start_ts DESC, ingested_at DESC LIMIT 60"
+                ),
+                {"u": uid, "cut": day_end_capped},
+            ).fetchall()
+            seen_st: set[Any] = set()
+            chrono_rev: list[tuple[Any, Any, Any]] = []
+            for br in bar_rows:
+                if br[0] in seen_st:
+                    continue
+                seen_st.add(br[0])
+                chrono_rev.append((br[1], br[2], br[3]))
+            chrono_hlc = list(reversed(chrono_rev))
+            pe_info = planned_exit_level_for_position(sid, int(pd_row["qty_lots"]), chrono_hlc)
+            pd_row["planned_exit_price"] = (
+                format(pe_info["price"], "f") if pe_info["price"] is not None else None
+            )
+            pd_row["planned_exit_basis_ru"] = pe_info["basis_ru"]
+            pd_row["planned_exit_rule_ru"] = pe_info["rule_ru"]
 
         long_open = sum(1 for p in pos_detail if int(p["qty_lots"]) > 0)
         short_open = sum(1 for p in pos_detail if int(p["qty_lots"]) < 0)
@@ -757,18 +859,28 @@ def render_trio_markdown_ru(report: Mapping[str, Any]) -> str:
                 f"- Сигналы дня: `{s.get('signals_day')}`; L2 карточки дня: `{s.get('l2_cards_day')}`; всего: `{s.get('l2_cards_total')}`",
                 f"- Автостопов: день {s.get('auto_stops_day')}, всего {s.get('auto_stops_total')}. Топ кодов отказа риска: `{s.get('top_risk_reject_codes_day')}`",
                 "",
-                "| Тикер | Сторона | Лоты | Лот шт. | Цена марка | Стоимость (знак) ₽ | Стоп |",
-                "|---|---|---:|---:|---:|---:|---:|",
+                "| Тикер | Сторона | Лоты | Лот шт. | Цена марка | Стоимость (знак) ₽ | Стоп | План закрытия (уровень FLAT) |",
+                "|---|---|---:|---:|---:|---:|---:|---:|",
             ]
         )
         op_raw = s.get("open_positions")
         op: list[Any] = op_raw if isinstance(op_raw, list) else []
         if not op:
-            lines.append("| — | открытых позиций нет | 0 | — | — | 0 | — |")
+            lines.append("| — | открытых позиций нет | 0 | — | — | 0 | — | — |")
         for p in op:
             if isinstance(p, Mapping):
+                pe_px = (
+                    _price_short(p.get("planned_exit_price"))
+                    + (
+                        f" ({p.get('planned_exit_basis_ru')})"
+                        if p.get("planned_exit_basis_ru")
+                        else ""
+                    )
+                    if p.get("planned_exit_price")
+                    else "н/д"
+                )
                 lines.append(
-                    f"| {p.get('ticker')} ({p.get('class_code')}) | {p.get('side_ru')} | {p.get('qty_lots')} | {p.get('lot_size')} | {p.get('mark_price') or 'н/д'} | {p.get('market_value_signed_rub')} | {p.get('stop_price') or 'н/д'} |"
+                    f"| {p.get('ticker')} ({p.get('class_code')}) | {p.get('side_ru')} | {p.get('qty_lots')} | {p.get('lot_size')} | {_price_short(p.get('mark_price'))} | {p.get('market_value_signed_rub')} | {_price_short(p.get('stop_price'))} | {pe_px} |"
                 )
         lines.append("")
     return "\n".join(lines) + "\n"

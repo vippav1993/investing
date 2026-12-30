@@ -778,6 +778,8 @@ class TelegramL2Service:
         chat_id: int,
         send_card_fn: CardSendFn,
         ttl_seconds: int = 180,
+        max_attempts: int = 3,
+        retry_backoff_s: float = 0.5,
     ) -> IssuedL2Approval:
         issued = await self.issue_approval(
             card=card, user_id=user_id, chat_id=chat_id, ttl_seconds=ttl_seconds
@@ -793,13 +795,30 @@ class TelegramL2Service:
                 [{"text": f"Подтвердить ({ttl_seconds} с)", "callback_data": issued.callback_data}]
             ]
         }
-        try:
-            await send_card_fn(chat_id, text_body, reply_markup)
-        except Exception as exc:
-            await asyncio.to_thread(
-                self._revoke_undelivered_sync, issued.nonce, f"{type(exc).__name__}"
-            )
-            raise TelegramL2Error("TELEGRAM_CARD_SEND_FAILED", type(exc).__name__) from None
+        attempts = max(1, min(5, int(max_attempts)))
+        delivered = False
+        last_exc: Exception | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                await send_card_fn(chat_id, text_body, reply_markup)
+                delivered = True
+                break
+            except Exception as exc:
+                last_exc = exc
+                # Network/transport timeouts are retryable (same nonce -> idempotent on click).
+                # Explicit API rejections (4xx) and generic caller errors are not retried by Telegram L2
+                # unless generic exception (fail-safe: generic exceptions get bounded retries too).
+                retryable = (
+                    not isinstance(exc, TelegramL2Error) or exc.code == "TELEGRAM_API_HTTP_ERROR"
+                )
+                if not retryable or attempt >= attempts:
+                    break
+                if retry_backoff_s > 0:
+                    await asyncio.sleep(retry_backoff_s)
+        if not delivered:
+            err_type = type(last_exc).__name__ if last_exc is not None else "Exception"
+            await asyncio.to_thread(self._revoke_undelivered_sync, issued.nonce, err_type)
+            raise TelegramL2Error("TELEGRAM_CARD_SEND_FAILED", err_type) from None
         return issued
 
     def _revoke_undelivered_sync(self, nonce: UUID, err_kind: str) -> None:
@@ -1388,10 +1407,19 @@ class TelegramBotApiClient:
             raise TelegramL2Error("TELEGRAM_API_REJECTED", self._mask(desc)[:300])
         return body.get("result")
 
-    async def _call(self, method: str, payload: Mapping[str, Any]) -> Any:
+    async def _call(
+        self,
+        method: str,
+        payload: Mapping[str, Any],
+        *,
+        timeout_s: float | None = None,
+    ) -> Any:
         url = f"{self._base_url}/bot{self._token}/{method}"
         try:
-            resp = await self._client.post(url, json=dict(payload))
+            if timeout_s is None:
+                resp = await self._client.post(url, json=dict(payload))
+            else:
+                resp = await self._client.post(url, json=dict(payload), timeout=timeout_s)
         except httpx.HTTPError as exc:
             raise TelegramL2Error("TELEGRAM_API_HTTP_ERROR", self._mask(str(exc))[:300]) from None
         return self._handle_response(resp)
@@ -1462,7 +1490,12 @@ class TelegramBotApiClient:
             )
 
     async def send_card(
-        self, chat_id: int, text_value: str, reply_markup: Mapping[str, Any]
+        self,
+        chat_id: int,
+        text_value: str,
+        reply_markup: Mapping[str, Any],
+        *,
+        timeout_s: float = 8.0,
     ) -> None:
         await self._call(
             "sendMessage",
@@ -1471,6 +1504,7 @@ class TelegramBotApiClient:
                 "text": text_value[:TELEGRAM_MESSAGE_TEXT_LIMIT],
                 "reply_markup": dict(reply_markup),
             },
+            timeout_s=timeout_s,
         )
 
     async def get_updates(

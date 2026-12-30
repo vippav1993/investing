@@ -117,6 +117,17 @@ class L2CardRateLimiter:
         self._global.append(t)
         return True
 
+    def release(self, strategy_id: str) -> None:
+        """Refund the most recent allow() token (used only when card was NOT delivered and nonce revoked)."""
+        hist = self._per_strategy.get(strategy_id)
+        if not hist:
+            return
+        last_t = hist.pop()
+        for i in range(len(self._global) - 1, -1, -1):
+            if self._global[i] == last_t:
+                self._global.pop(i)
+                break
+
 
 def build_trio_l2_card_handler(
     engine: Engine,
@@ -241,6 +252,11 @@ def build_trio_l2_card_handler(
                 )
                 stats.cards_sent += 1
             except TelegramL2Error as exc:
+                if rate_limiter is not None:
+                    rate_limiter.release(signal.strategy_id)
+                    extra["rate_limit_released_on_failed_delivery"] = (
+                        extra.get("rate_limit_released_on_failed_delivery", 0) + 1
+                    )
                 stats.cards_send_failed += 1
                 logger.warning(
                     "trio l2 card delivery failed (%s); nonce revoked if created", exc.code
